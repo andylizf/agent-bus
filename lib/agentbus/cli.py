@@ -806,8 +806,7 @@ def main(argv=None):
             return 2
     explicit_opt_out = a.cmd == "auto-upgrade" and a.action == "off"
     if a.cmd not in ("_install", "_upgrade-probe"):
-        timer = not explicit_opt_out and a.cmd not in ("_auto-upgrade-setup", "_auto-upgrade-timer",
-                                                       "_auto-upgrade-recover")
+        timer = not explicit_opt_out and a.cmd not in ("_auto-upgrade-setup", "_auto-upgrade-recover")
         try:
             auto_upgrade.bootstrap(timer=timer)
         except (Refused, OSError) as e:

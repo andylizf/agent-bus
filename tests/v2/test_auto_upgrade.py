@@ -31,6 +31,7 @@ class AutoUpgrade(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.tags = {}
         self.fetch = None
+        self.annotations = {}
         self.calls = []
         self.broken = False
         self.list_delay = 0
@@ -62,18 +63,20 @@ class AutoUpgrade(unittest.TestCase):
             self.assertEqual(args[-2], au.REPO)
             if self.delete_during_fetch:
                 raise core.Refused(f"git exited 128: fatal: couldn't find remote ref {args[-1]}")
-            self.fetch = self.tags[args[-1].removeprefix("refs/tags/")] if self.fetch is None else self.fetch
+            self.fetched = self.fetch or self.tags[args[-1].removeprefix("refs/tags/")]
             return ""
         if action == "rev-parse":
-            return self.fetch[0 if args[3] == "FETCH_HEAD" else 1]
+            return self.fetched[0 if args[3] == "FETCH_HEAD" else 1]
         if action == "ls-tree":
-            self.assertEqual(args[4], self.fetch[1])
-            self.fetch = None
+            self.assertEqual(args[4], self.fetched[1])
             files = [b"100755 blob bus\tbin/bus", b"100644 blob lib\tlib/agentbus/__init__.py"]
             if getattr(self, "withdrawn", None):
                 files.append(b"100644 blob withdrawn\tauto-upgrade-withdrawn")
             return b"\0".join(files) + b"\0"
         self.assertEqual(action, "cat-file")
+        if args[3] == "tag":
+            self.assertEqual(args[4], self.fetched[0])
+            return b"object " + self.fetched[1].encode() + b"\n\n" + self.annotations.get(args[4], b"Release\n")
         if args[-1] == "lib":
             return b""
         if args[-1] == "withdrawn":
@@ -98,7 +101,7 @@ if sys.argv[1] == '_upgrade-probe':
         self.now += au.SOAK_S - 1
         self.assertEqual(self.check()[1], 0)
         self.assertEqual(os.readlink(core.BIN()), before)
-        self.assertEqual([call[0] for call in self.calls], ["ls-remote", "ls-remote"])
+        self.assertFalse(any(call[2:4] == ("cat-file", "blob") for call in self.calls))
         self.now += 1
         self.assertEqual(self.check(), ("upgraded v2.0.8 to v2.0.10", 0))
         self.assertEqual(runner.build_version(runner.build_root(core.BIN())), "v2.0.10")
@@ -113,10 +116,10 @@ if sys.argv[1] == '_upgrade-probe':
         self.assertEqual(len(au.read_state()["upgrades"]), 1)
 
     def test_major_opt_in_and_downgrade_guard(self):
-        self.tags = {"v3.0.0": ("a" * 40, "a" * 40), "v2.0.7": ("b" * 40, "b" * 40)}
-        self.check()
-        self.now += au.SOAK_S
+        self.tags = {"v3.0.0": ("a" * 40, "b" * 40), "v2.0.7": ("c" * 40, "d" * 40)}
+        self.annotations = {"a" * 40: b"agent-bus: force\n", "c" * 40: b"agent-bus: force\n"}
         self.assertEqual(self.check(), ("no eligible update (newer major needs opt-in)", 0))
+        self.assertFalse(any("fetch" in call for call in self.calls))
         self.assertEqual(runner.installed_build(), "v2.0.8")
         with patch.object(runner, "user_manager_ok", return_value=False):
             au.configure("on", allow_major=True)
@@ -124,6 +127,42 @@ if sys.argv[1] == '_upgrade-probe':
         self.tags.pop("v3.0.0")
         self.assertEqual(self.check(), ("no newer release", 0))
         self.assertEqual(au.doctor(True, True)["current_tag"], "v3.0.0")
+
+    def test_only_exact_annotated_marker_skips_soak(self):
+        self.tags = {"v2.0.9": ("a" * 40, "a" * 40), "v2.0.10": ("b" * 40, "c" * 40)}
+        self.annotations["b" * 40] = b"An example: agent-bus: force\n"
+        self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
+        self.now += au.SOAK_S
+        self.tags.update({"v2.0.11": ("d" * 40, "e" * 40), "v2.0.12": ("f" * 40, "0" * 40)})
+        self.annotations["d" * 40] = b"Release notes\n\nagent-bus: force\n"
+        self.assertEqual(self.check(), ("upgraded v2.0.8 to v2.0.11", 0))
+        self.assertEqual(au.read_state()["seen"]["v2.0.11"]["first"], self.now)
+        self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
+
+    def test_moved_forced_tag_reverifies_identity_and_marker(self):
+        tag = "v2.0.9"
+        self.tags[tag] = ("a" * 40, "b" * 40)
+        self.annotations["a" * 40] = b"agent-bus: force\n"
+        lock = Mock(wraps=au.lock())
+        lock.change_mode.side_effect = [True, False]
+        with patch.object(au, "lock", return_value=lock):
+            self.assertEqual(self.check(), ("skipped: a run is starting", 0))
+        self.assertTrue(any(call[2:5] == ("cat-file", "tag", "a" * 40) for call in self.calls))
+        self.calls.clear()
+
+        self.fetch = ("c" * 40, "b" * 40)
+        result, rc = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("changed during fetch", result)
+        self.assertFalse(any("cat-file" in call for call in self.calls))
+        self.assertEqual(runner.installed_build(), "v2.0.8")
+
+        self.tags[tag], self.fetch = self.fetch, None
+        self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
+        self.tags[tag] = ("d" * 40, "e" * 40)
+        self.annotations["d" * 40] = b"agent-bus: force\n"
+        self.assertEqual(self.check(), ("upgraded v2.0.8 to v2.0.9", 0))
+        self.assertEqual(au.read_state()["upgrades"][0]["commit"], "e" * 40)
 
     def test_retag_starts_new_soak_even_when_commit_is_unchanged(self):
         self.tags = {"v2.0.9": ("a" * 40, "b" * 40)}
@@ -135,28 +174,30 @@ if sys.argv[1] == '_upgrade-probe':
 
     def test_soak_starts_when_tag_listing_arrives(self):
         self.tags = {"v2.0.9": ("a" * 40, "a" * 40)}
+        started = self.now
         self.list_delay = 5
-        self.check()
+        self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
+        observed = au.read_state()["seen"]["v2.0.9"]["first"]
+        self.assertEqual(observed, started + 5)
         self.list_delay = 0
-        self.now -= au.SOAK_S
+        self.now = started + au.SOAK_S
         self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
-        self.now += au.SOAK_S
-        self.now += au.SOAK_S - 0.25
+        self.now = observed + au.SOAK_S - 0.25
         self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
-        self.now += 0.25
+        self.now = observed + au.SOAK_S
         self.assertEqual(self.check(), ("upgraded v2.0.8 to v2.0.9", 0))
 
     def test_changed_fetch_and_broken_build_keep_current(self):
-        self.tags = {"v2.0.9": ("a" * 40, "b" * 40)}
+        self.tags = {"v2.0.9": ("a" * 40, "a" * 40)}
         self.check()
         self.now += au.SOAK_S
-        self.fetch = ("c" * 40, "b" * 40)
+        self.fetch = ("c" * 40, "c" * 40)
         result, rc = self.check()
         self.assertEqual(rc, 1)
         self.assertIn("changed during fetch", result)
         self.assertEqual(au.doctor(False, False)["last_result"], result)
         self.assertEqual(runner.installed_build(), "v2.0.8")
-        self.assertEqual(au.read_state()["seen"]["v2.0.9"], dict(oid="c" * 40, commit="b" * 40, first=self.now))
+        self.assertEqual(au.read_state()["seen"]["v2.0.9"], dict(oid="c" * 40, commit="c" * 40, first=self.now))
         self.fetch = None
         self.assertEqual(self.check(), ("waiting for the 24 h soak", 0))
         self.now += au.SOAK_S
@@ -223,7 +264,7 @@ if sys.argv[1] == '_upgrade-probe':
             self.assertEqual(cli.cmd_auto_upgrade(args), 0)
         self.assertEqual(runner.installed_build(), "v2.0.8")
 
-    def test_timer_default_opt_out_and_early_daily_schedule(self):
+    def test_timer_default_opt_out_and_three_hour_schedule(self):
         au.unit_dir().mkdir(parents=True)
         (au.unit_dir() / "bus-adopt.service").touch()
         with patch.object(runner, "user_manager_ok", return_value=True), \
@@ -234,7 +275,7 @@ if sys.argv[1] == '_upgrade-probe':
             timer = (au.unit_dir() / "bus-auto-upgrade.timer").read_text()
             service = (au.unit_dir() / "bus-auto-upgrade.service").read_text()
             self.assertIn(f"ConditionHost={core.HOST}", timer)
-            self.assertIn("OnActiveSec=15min\nOnUnitActiveSec=1d", timer)
+            self.assertIn("OnActiveSec=15min\nOnUnitActiveSec=3h\nRandomizedDelaySec=15min\nAccuracySec=1us", timer)
             self.assertIn(f'"{au.service_entry()}" _auto-upgrade-timer', service)
             self.assertIn(f'"{au.service_entry()}" _auto-upgrade-recover', service)
             adopt = (au.unit_dir() / "bus-adopt.service.d" / "auto-upgrade.conf").read_text()
@@ -245,6 +286,57 @@ if sys.argv[1] == '_upgrade-probe':
         self.assertEqual(self.check(), ("off", 0))
         self.assertEqual(self.calls, [])
         self.assertFalse(au.doctor(False, False)["enabled"])
+
+    def test_existing_timer_refreshes_after_older_upgrader_confirms_candidate(self):
+        self.install_current("v2.0.9")
+        build_root = runner.build_root
+        build = build_root(core.BIN())
+        shutil.copyfile(REPO / "bin" / "service-entry.py", Path(build, "bin", "service-entry.py"))
+        timer = au.unit_dir() / "bus-auto-upgrade.timer"
+        timer.parent.mkdir(parents=True)
+        old_schedule = "[Timer]\nOnActiveSec=15min\nOnUnitActiveSec=1d\n"
+        timer.write_text(old_schedule)
+        core.private_dir()
+        core.write_private(au.state_file(), {"pending": {"build": "v2.0.9"}})
+        with patch.object(runner, "build_root", wraps=lambda path=None: build if path is None else build_root(path)), \
+                patch.object(cli, "cmd_auto_timer", return_value=0), \
+                patch.object(runner, "user_manager_ok", return_value=True) as manager, \
+                patch.object(au, "linger_status", return_value="yes"), \
+                patch.object(runner, "sysctl", return_value=(0, "", "")) as systemctl:
+            self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            self.assertEqual(timer.read_text(), old_schedule)
+            systemctl.assert_not_called()
+
+            core.write_private(au.state_file(), {"upgrades": [{"build": "v2.0.9"}]})
+            au.settings({"enabled": "off"})
+            self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            self.assertEqual(timer.read_text(), old_schedule)
+            systemctl.assert_not_called()
+
+            au.settings({"enabled": "on", "timer_interval": "3h"})
+            manager.return_value = False
+            self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            self.assertFalse(au.settings().get("timer_interval"))
+            self.assertIn(au.TIMER_SCHEDULE, timer.read_text())
+            systemctl.assert_not_called()
+
+            manager.return_value = True
+            systemctl.return_value = (1, "", "reload failed")
+            with patch("sys.stderr") as stderr:
+                self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            self.assertIn("reload failed", stderr.write.call_args_list[0].args[0])
+            self.assertFalse(au.settings().get("timer_interval"))
+            self.assertIn(au.TIMER_SCHEDULE, timer.read_text())
+
+            systemctl.reset_mock()
+            systemctl.return_value = (0, "", "")
+            self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            self.assertEqual([call.args for call in systemctl.call_args_list],
+                             [("daemon-reload",), ("enable", "--now", "bus-auto-upgrade.timer")])
+            self.assertEqual(au.settings()["timer_interval"], "3h")
+            systemctl.reset_mock()
+            self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            systemctl.assert_not_called()
 
     def test_manual_switch_from_legacy_build_bootstraps_timer(self):
         source = self.root / "upgrade-source"
@@ -276,10 +368,16 @@ if sys.argv[1] == '_upgrade-probe':
                "commit", "--quiet", "-m", "release")
         au.git("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
                "tag", "-a", "v2.0.9", "-m", "release")
+        au.git("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+               "tag", "-a", "v2.0.10", "-m", "release", "-m", "agent-bus: force")
         with patch.object(au, "REPO", Path(repo).as_uri()):
-            oid, commit = au.release_refs()["v2.0.9"]
+            refs = au.release_refs()
+            oid, commit = refs["v2.0.9"]
             self.assertNotEqual(oid, commit)
             au.fetch(src, "v2.0.9", oid, commit)
+            self.assertFalse(au.forced_tag(src, oid))
+            au.fetch(src, "v2.0.10", *refs["v2.0.10"])
+            self.assertTrue(au.forced_tag(src, refs["v2.0.10"][0]))
             au.git("-C", repo, "tag", "-d", "v2.0.9")
             with self.assertRaisesRegex(au.TagDeleted, "v2.0.9 disappeared during fetch"):
                 au.fetch(str(self.root / "deleted"), "v2.0.9", oid, commit)
@@ -287,10 +385,9 @@ if sys.argv[1] == '_upgrade-probe':
         self.assertEqual(au.git("-C", src, "show", f"{commit}:committed"), "tagged tree")
 
     def test_failed_takeover_rolls_back_and_newer_release_withdraws_older(self):
-        self.tags = {"v2.0.9": ("a" * 40, "a" * 40), "v2.0.10": ("b" * 40, "b" * 40)}
+        self.tags = {"v2.0.9": ("a" * 40, "a" * 40), "v2.0.10": ("c" * 40, "b" * 40)}
+        self.annotations["c" * 40] = b"agent-bus: force\n"
         self.withdrawn = b"v2.0.9\n"
-        self.check()
-        self.now += au.SOAK_S
 
         def fails_on_candidate(build, active):
             self.assertEqual(runner.installed_build(), build)
@@ -313,7 +410,7 @@ if sys.argv[1] == '_upgrade-probe':
         self.assertEqual(runner.installed_build(), "v2.0.8")
         self.assertIn("b" * 40, au.read_state()["quarantine"])
         self.assertEqual(self.check(), ("newer releases are withdrawn or quarantined", 0))
-        self.assertEqual(len([a for a in self.calls if "fetch" in a]), 3)
+        self.assertEqual(len([a for a in self.calls if "ls-tree" in a]), 3)
 
     def test_slow_pass_can_succeed_on_retry(self):
         commit = "a" * 40

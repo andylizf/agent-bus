@@ -169,11 +169,26 @@ in. Rolling back from a build that does not start uses the previous build's own 
 ### Automatic upgrades
 
 Every install enables automatic upgrades by default. On the board host, `bus-auto-upgrade.timer` checks the
-public `andylizf/agent-bus` Git repository about 15 minutes after the timer starts and daily after that. Each
-account waits at least 24 hours from when it first sees an exact `vX.Y.Z` tag object and commit. If a check sees a
-tag change or disappear, it starts a fresh wait when the tag returns, even when it returns to the same commit.
-The updater picks the newest eligible version. It stays within the installed major version unless you run
-`bus auto-upgrade on --allow-major`, and it requires a higher version in either mode.
+public `andylizf/agent-bus` Git repository 15 to 30 minutes after the timer starts and every 3 hours to 3 hours
+15 minutes after that. A random delay spreads checks across accounts. Each account waits at least 24 hours from
+when it first sees a normal release's exact `vX.Y.Z` tag object and commit. If a check sees a tag change or
+disappear, it starts a fresh wait, even when the tag returns to the same commit. The updater picks the newest
+eligible version. It stays within the installed major version unless you run `bus auto-upgrade on --allow-major`,
+and it requires a higher version in either mode.
+
+To force a release, publish a new higher `vX.Y.Z` as an annotated tag with `agent-bus: force` on its own line
+in the tag message. For example, to release the commit at `HEAD` as v2.0.11:
+
+```sh
+git tag -a v2.0.11 -m 'agent-bus v2.0.11' -m 'agent-bus: force'
+git push origin refs/tags/v2.0.11
+```
+
+The updater reads the marker from the fetched tag object after matching both its object ID and its peeled commit
+to the public tag listing. This makes the release eligible at the next check without the 24-hour soak. An active
+timer checks within 3 hours 15 minutes during normal operation. The same version guards, withdrawal list,
+retry backoff, quarantine, lock, and rollback apply. Clients need a build with force support before they can use
+the marker.
 
 The updater builds from regular files in the verified Git commit. The previous build drives the switch and
 checks that the candidate can load existing run state. The takeover budget is 13 minutes: six minutes each for
@@ -194,13 +209,14 @@ builds, so a launch already in progress defers the switch.
 
 To recall a release, remove its tag from the public repository and publish the replacement under a higher version.
 A release can also include a root-level `auto-upgrade-withdrawn` file listing older `vX.Y.Z` tags, one per line.
-Once an account checks the newer verified release after its soak, it remembers those withdrawals even if takeover
-fails. A recalled tag stops being a candidate for that account. An account already running it waits for a higher
+Once an account stages the newer verified release, it remembers those withdrawals even if takeover fails.
+A recalled tag stops being a candidate for that account. An account already running it waits for a higher
 eligible version.
 
 Anyone who can push tags to `andylizf/agent-bus` can run code in every account with automatic upgrades enabled
-after the 24-hour soak. To opt out at install, pass `--no-auto-upgrade` to `bin/install.sh`. For an existing
-install, run `bus auto-upgrade off`. Run `bus auto-upgrade on` to turn it back on with the same-major rule.
+and can use the force marker to skip the soak. To opt out at install, pass `--no-auto-upgrade` to `bin/install.sh`.
+For an existing install, run `bus auto-upgrade off`. Run `bus auto-upgrade on` to turn it back on with the
+same-major rule.
 
 For an install on v2.0.0 through v2.0.8, fetch and check out a release that includes automatic upgrades in
 `~/src/agent-bus`, then run this one-time command on the board host:
@@ -211,10 +227,12 @@ For an install on v2.0.0 through v2.0.8, fetch and check out a release that incl
 
 The checkout's `bus` sets up the timer as part of the switch. If the installed older `bus` performs the upgrade,
 the new build sets up the timer and creates `release.json` on its first invocation. Its first check identifies the
-installed tag from the commit and installed files. `bus doctor` shows the current tag or build ID, timer
-availability, last check, result, retry, and quarantine reasons. The timer requires a systemd user manager with linger
-enabled. Run `loginctl enable-linger "$USER"`, then `bus auto-upgrade on` to start the timer when it was
-unavailable. Automatic upgrades record the source version, destination tag and time in
+installed tag from the commit and installed files. On an installation with the daily timer, the new build
+rewrites and reloads it the first time the confirmed build runs on the board host, including through the timer
+service itself. `bus doctor` shows the current tag or build ID, timer availability, last check, result, retry,
+and quarantine reasons. The timer requires a systemd user manager with linger enabled. Run
+`loginctl enable-linger "$USER"`, then `bus auto-upgrade on` to start the timer when it was unavailable.
+Automatic upgrades record the source version, destination tag and time in
 `~/.local/state/agent-bus/auto-upgrade.json`.
 
 Each supervisor publishes its running tag or build ID in the entry's `build` field and in the heartbeat file

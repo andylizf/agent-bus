@@ -18,6 +18,14 @@ from .core import Refused
 
 REPO = "https://github.com/andylizf/agent-bus.git"
 SOAK_S = 24 * 60 * 60
+TIMER_INTERVAL = "3h"
+TIMER_SCHEDULE = (
+    "OnActiveSec=15min\n"
+    f"OnUnitActiveSec={TIMER_INTERVAL}\n"
+    "RandomizedDelaySec=15min\n"
+    "AccuracySec=1us\n"
+)
+FORCE_MARKER = b"agent-bus: force"
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 OID = re.compile(r"[0-9a-f]{40}")
 PASS_ALLOWANCE_S = 6 * 60  # Up to two 60 s GPU views plus systemd, admission and hook waits in a pass.
@@ -98,6 +106,11 @@ def fetch(src, tag, oid, commit):
     actual = (actual_oid, actual_commit)
     if actual != (oid, commit):
         raise TagChanged(tag, (oid, commit), actual)
+
+
+def forced_tag(src, oid):
+    raw = git("-C", src, "cat-file", "tag", oid, binary=True)
+    return FORCE_MARKER in raw.partition(b"\n\n")[2].split(b"\n")
 
 
 def release_blobs(src, commit):
@@ -199,18 +212,35 @@ def link_to_build(link, build):
             os.unlink(tmp)
 
 
+def timer_needs_refresh():
+    conf = settings()
+    if conf.get("enabled") == "off":
+        return False
+    try:
+        rendered = (unit_dir() / f"{unit_name()}.timer").read_text()
+    except FileNotFoundError:
+        return False
+    return TIMER_SCHEDULE not in rendered or (
+        conf.get("timer_interval") != TIMER_INTERVAL and runner.user_manager_ok() and linger_status() == "yes")
+
+
 def bootstrap(*, timer=True):
-    """An older upgrader copies only bin/ and lib/. Initialize that build on its first invocation."""
+    """Initialize legacy builds and refresh the timer after an older upgrader switches builds."""
     build = runner.build_root()
-    if (os.path.dirname(build) != os.path.realpath(core.BUILDS()) or build != runner.build_root(core.BIN())
-            or not core.load_conf().get("host")):
+    if os.path.dirname(build) != os.path.realpath(core.BUILDS()) or build != runner.build_root(core.BIN()):
+        return
+    host = core.load_conf().get("host")
+    if not host:
+        return
+    state = read_state()
+    if state.get("pending"):
         return
     metadata = Path(build, runner.BUILD_RELEASE)
     current = runner.build_release(build) if metadata.is_file() else {}
-    install_timer = timer and (not metadata.is_file() or (
+    setup_timer = timer and (not metadata.is_file() or (
         "legacy_build" in current and not os.path.exists(service_entry()) and settings().get("enabled") != "off"))
-    state = read_state()
-    if state.get("pending") or (build_confirmed(state, runner.build_id(build)) and not install_timer):
+    refresh_timer = timer and host in (core.HOST, socket.gethostname()) and timer_needs_refresh()
+    if build_confirmed(state, runner.build_id(build)) and not (setup_timer or refresh_timer):
         return
     upgrade_lock = lock()
     if not upgrade_lock.acquire():
@@ -224,7 +254,7 @@ def bootstrap(*, timer=True):
             core.write_private(metadata, {"legacy_build": bid})
         if not build_confirmed(state, bid):
             confirm_manual(build)
-        if install_timer:
+        if setup_timer or (refresh_timer and timer_needs_refresh()):
             sync_timer()
     finally:
         upgrade_lock.release()
@@ -262,7 +292,7 @@ def install_timer():
         f"ExecStopPost={executable} _auto-upgrade-recover\nTimeoutStartSec={SERVICE_TIMEOUT_S}\n"
         f"TimeoutStopSec={RECOVERY_TIMEOUT_S}\n")
     (units / f"{name}.timer").write_text(
-        f"{unit}\n[Timer]\nOnActiveSec=15min\nOnUnitActiveSec=1d\n\n[Install]\nWantedBy=timers.target\n")
+        f"{unit}\n[Timer]\n{TIMER_SCHEDULE}\n[Install]\nWantedBy=timers.target\n")
     adopt = core.component(os.environ.get("AGENT_BUS_TIMER") or "bus-adopt", "adopt unit")
     if (units / f"{adopt}.service").is_file():
         drop_in = units / f"{adopt}.service.d"
@@ -286,9 +316,12 @@ def configure(action, allow_major=False):
 
 
 def sync_timer():
-    enabled = settings().get("enabled") != "off"
+    conf = settings()
+    enabled = conf.get("enabled") != "off"
     timer = unit_name() + ".timer"
     if enabled:
+        if conf.get("timer_interval"):
+            settings({"timer_interval": ""})
         install_timer()
     elif not (unit_dir() / timer).exists():
         return "off"
@@ -309,6 +342,8 @@ def sync_timer():
         rc, out, err = runner.sysctl("enable", "--now", timer)
     if rc:
         raise Refused(f"auto-upgrade timer: {(err or out).strip() or 'systemctl failed'}")
+    if enabled:
+        settings({"timer_interval": TIMER_INTERVAL})
     return "on" if enabled else "off"
 
 
@@ -563,7 +598,7 @@ def check(flip):
         except TagChanged as e:
             oid, commit = e.actual
             state.setdefault("seen", {})[e.tag] = dict(oid=oid, commit=commit, first=wall_time())
-            state["last_result"] = f"failed: {e}; 24 h soak restarted"
+            state["last_result"] = f"failed: {e}; reset tag observation"
             core.write_private(state_file(), state)
             return state["last_result"], 1
         except TagDeleted as e:
@@ -601,8 +636,30 @@ def update(state, allow_major):
     newer = [tag for tag in refs if version(tag) > floor and (allow_major or version(tag)[0] == floor[0])]
     allowed = [tag for tag in newer if tag not in state.get("withdrawn", [])
                and refs[tag][1] not in state.get("quarantine", {})]
-    eligible = [tag for tag in allowed if now - seen[tag]["first"] >= SOAK_S]
-    if not eligible:
+    for tag in sorted(allowed, key=version, reverse=True):
+        oid, commit = refs[tag]
+        soaked = now - seen[tag]["first"] >= SOAK_S
+        if not soaked and oid == commit:
+            continue
+        retry = state.get("retries", {}).get(commit)
+        backoff = None
+        if retry and now < retry["retry_at"]:
+            retry_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(retry["retry_at"]))
+            backoff = f"{tag} retry after {retry_at}: {retry['reason']}"
+        if soaked and backoff:
+            return backoff
+        with tempfile.TemporaryDirectory(prefix="fetch-", dir=core.STATE()) as src:
+            fetch(src, tag, oid, commit)
+            if not soaked and not forced_tag(src, oid):
+                continue
+            if backoff:
+                return backoff
+            try:
+                build, withdrawn = stage_release(src, tag, commit)
+            except Refused as e:
+                raise Refused(record_failure(state, tag, commit, None, str(e)).removeprefix("failed: ")) from e
+        break
+    else:
         if allowed:
             return "waiting for the 24 h soak"
         if newer:
@@ -610,18 +667,6 @@ def update(state, allow_major):
         if any(version(tag)[0] > floor[0] for tag in refs):
             return "no eligible update (newer major needs opt-in)"
         return "no newer release"
-    tag = max(eligible, key=version)
-    oid, commit = refs[tag]
-    retry = state.get("retries", {}).get(commit)
-    if retry and now < retry["retry_at"]:
-        retry_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(retry["retry_at"]))
-        return f"{tag} retry after {retry_at}: {retry['reason']}"
-    with tempfile.TemporaryDirectory(prefix="fetch-", dir=core.STATE()) as src:
-        fetch(src, tag, oid, commit)
-        try:
-            build, withdrawn = stage_release(src, tag, commit)
-        except Refused as e:
-            raise Refused(record_failure(state, tag, commit, None, str(e)).removeprefix("failed: ")) from e
     state["withdrawn"] = sorted(set(state.get("withdrawn", [])) | set(withdrawn), key=version)
     before = current.get("tag") or f"{runner.installed_build()} (based on {base})"
     pending = {"from": before, "to": tag, "time": wall_time(), "commit": commit, "build": os.path.basename(build),
