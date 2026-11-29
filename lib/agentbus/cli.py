@@ -433,6 +433,10 @@ def cmd_doctor(a):
         current = upgrade["current_tag"] or upgrade["current_build"] or "none"
         print(f"auto-upgrade: {'on' if upgrade['enabled'] else 'off'} (timer {upgrade['timer']})")
         print(f"  current tag or build: {current}; last check: {checked}; last result: {upgrade['last_result'] or '-'}")
+        if upgrade["timer_error"]:
+            print(f"  timer setup error: {upgrade['timer_error']}")
+        for reason in upgrade["invalid_tags"].values():
+            print(f"  invalid release tag: {reason}")
         for commit, failed in upgrade["retries"].items():
             print(f"  failed attempt {failed['attempts']}/3 for {failed['build'] or commit}: {failed['reason']}")
         for commit, bad in upgrade["quarantine"].items():

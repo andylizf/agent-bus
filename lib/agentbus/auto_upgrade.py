@@ -50,6 +50,10 @@ class TagDeleted(Refused):
         super().__init__(f"{tag} disappeared during fetch")
 
 
+class InvalidTagTarget(Refused):
+    pass
+
+
 def version(tag):
     match = TAG.fullmatch(tag)
     return tuple(map(int, match.groups())) if match else None
@@ -98,19 +102,24 @@ def fetch(src, tag, oid, commit):
         raise
     actual_oid = git("-C", src, "rev-parse", "FETCH_HEAD")
     try:
-        actual_commit = git("-C", src, "rev-parse", "FETCH_HEAD^{commit}")
+        target = git("-C", src, "rev-parse", "FETCH_HEAD^{}")
     except Refused:
         if actual_oid != oid:
             raise TagChanged(tag, (oid, commit), (actual_oid, None)) from None
         raise
-    actual = (actual_oid, actual_commit)
+    actual = (actual_oid, target)
     if actual != (oid, commit):
         raise TagChanged(tag, (oid, commit), actual)
+    kind = git("-C", src, "cat-file", "-t", target)
+    if kind != "commit":
+        raise InvalidTagTarget(f"{tag} points to a {kind}, expected a commit")
 
 
-def forced_tag(src, oid):
+def forced_tag(src, tag, oid):
     raw = git("-C", src, "cat-file", "tag", oid, binary=True)
-    return FORCE_MARKER in raw.partition(b"\n\n")[2].split(b"\n")
+    headers, _, message = raw.partition(b"\n\n")
+    name = next((line for line in headers.split(b"\n") if line.startswith(b"tag ")), b"")
+    return name == b"tag " + tag.encode("ascii") and FORCE_MARKER in message.split(b"\n")
 
 
 def release_blobs(src, commit):
@@ -217,11 +226,17 @@ def timer_needs_refresh():
     if conf.get("enabled") == "off":
         return False
     try:
-        rendered = (unit_dir() / f"{unit_name()}.timer").read_text()
+        rendered = (unit_dir() / f"{unit_name()}.timer").read_bytes()
     except FileNotFoundError:
         return False
-    return TIMER_SCHEDULE not in rendered or (
+    return TIMER_SCHEDULE.encode("ascii") not in rendered or (
         conf.get("timer_interval") != TIMER_INTERVAL and runner.user_manager_ok() and linger_status() == "yes")
+
+
+def bootstrap_timer_needed(metadata, current, host):
+    return (not metadata.is_file()
+            or ("legacy_build" in current and not os.path.exists(service_entry()) and settings().get("enabled") != "off")
+            or (host in (core.HOST, socket.gethostname()) and timer_needs_refresh()))
 
 
 def bootstrap(*, timer=True):
@@ -237,10 +252,12 @@ def bootstrap(*, timer=True):
         return
     metadata = Path(build, runner.BUILD_RELEASE)
     current = runner.build_release(build) if metadata.is_file() else {}
-    setup_timer = timer and (not metadata.is_file() or (
-        "legacy_build" in current and not os.path.exists(service_entry()) and settings().get("enabled") != "off"))
-    refresh_timer = timer and host in (core.HOST, socket.gethostname()) and timer_needs_refresh()
-    if build_confirmed(state, runner.build_id(build)) and not (setup_timer or refresh_timer):
+    try:
+        check_timer = timer and ("timer_error" in state or bootstrap_timer_needed(metadata, current, host))
+    except (OSError, Refused, UnicodeError):
+        # Retry under the upgrade lock before recording a migration error.
+        check_timer = True
+    if build_confirmed(state, runner.build_id(build)) and not check_timer:
         return
     upgrade_lock = lock()
     if not upgrade_lock.acquire():
@@ -250,12 +267,23 @@ def bootstrap(*, timer=True):
         if state.get("pending") or build != runner.build_root(core.BIN()):
             return
         bid = runner.build_id(build)
-        if not metadata.is_file():
+        legacy = not metadata.is_file()
+        if legacy:
             core.write_private(metadata, {"legacy_build": bid})
         if not build_confirmed(state, bid):
-            confirm_manual(build)
-        if setup_timer or (refresh_timer and timer_needs_refresh()):
-            sync_timer()
+            state = confirm_manual(build)
+        if check_timer:
+            try:
+                if legacy or bootstrap_timer_needed(metadata, runner.build_release(build), host):
+                    sync_timer()
+            except (OSError, Refused, UnicodeError) as e:
+                if state.get("timer_error") != str(e):
+                    state["timer_error"] = str(e)
+                    core.write_private(state_file(), state)
+                raise Refused(str(e)) from e
+            if "timer_error" in state:
+                del state["timer_error"]
+                core.write_private(state_file(), state)
     finally:
         upgrade_lock.release()
 
@@ -364,6 +392,7 @@ def confirm_manual(build):
     state = read_state()
     state["manual_build"] = runner.build_id(build)
     core.write_private(state_file(), state)
+    return state
 
 
 def request_check():
@@ -459,7 +488,8 @@ def doctor(user_manager, linger):
     result = state.get("last_result") or (f"verifying takeover of {pending['to']}" if pending else None)
     return dict(enabled=enabled, timer=timer, current_tag=current.get("tag"), current_build=installed,
                 base=current.get("base"), quarantine=state.get("quarantine", {}), retries=state.get("retries", {}),
-                last_check=state.get("last_check"), last_result=result)
+                last_check=state.get("last_check"), last_result=result, timer_error=state.get("timer_error"),
+                invalid_tags={tag: ref["invalid"] for tag, ref in state.get("seen", {}).items() if "invalid" in ref})
 
 
 def installed_release(refs):
@@ -624,8 +654,10 @@ def update(state, allow_major):
     seen = {}
     for tag, (oid, commit) in refs.items():
         prior = old.get(tag, {})
-        first = prior["first"] if prior.get("oid") == oid and prior.get("commit") == commit else now
-        seen[tag] = dict(oid=oid, commit=commit, first=first)
+        if prior.get("oid") == oid and prior.get("commit") == commit:
+            seen[tag] = dict(prior)
+        else:
+            seen[tag] = dict(oid=oid, commit=commit, first=now)
     state["seen"] = seen
     core.write_private(state_file(), state)
     current = installed_release(refs)
@@ -635,11 +667,13 @@ def update(state, allow_major):
         raise Refused("installed build has no release version; upgrade once from a tagged checkout")
     newer = [tag for tag in refs if version(tag) > floor and (allow_major or version(tag)[0] == floor[0])]
     allowed = [tag for tag in newer if tag not in state.get("withdrawn", [])
-               and refs[tag][1] not in state.get("quarantine", {})]
+               and refs[tag][1] not in state.get("quarantine", {}) and "invalid" not in seen[tag]]
+    waiting = False
     for tag in sorted(allowed, key=version, reverse=True):
         oid, commit = refs[tag]
         soaked = now - seen[tag]["first"] >= SOAK_S
         if not soaked and oid == commit:
+            waiting = True
             continue
         retry = state.get("retries", {}).get(commit)
         backoff = None
@@ -649,8 +683,13 @@ def update(state, allow_major):
         if soaked and backoff:
             return backoff
         with tempfile.TemporaryDirectory(prefix="fetch-", dir=core.STATE()) as src:
-            fetch(src, tag, oid, commit)
-            if not soaked and not forced_tag(src, oid):
+            try:
+                fetch(src, tag, oid, commit)
+            except InvalidTagTarget as e:
+                seen[tag]["invalid"] = str(e)
+                continue
+            if not soaked and not forced_tag(src, tag, oid):
+                waiting = True
                 continue
             if backoff:
                 return backoff
@@ -660,8 +699,10 @@ def update(state, allow_major):
                 raise Refused(record_failure(state, tag, commit, None, str(e)).removeprefix("failed: ")) from e
         break
     else:
-        if allowed:
+        if waiting:
             return "waiting for the 24 h soak"
+        if any("invalid" in seen[tag] for tag in newer):
+            return "no eligible update (invalid release tags; see bus doctor)"
         if newer:
             return "newer releases are withdrawn or quarantined"
         if any(version(tag)[0] > floor[0] for tag in refs):

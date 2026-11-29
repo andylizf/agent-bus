@@ -185,8 +185,9 @@ git push origin refs/tags/v2.0.11
 ```
 
 The updater reads the marker from the fetched tag object after matching both its object ID and its peeled commit
-to the public tag listing. This makes the release eligible at the next check without the 24-hour soak. An active
-timer checks within 3 hours 15 minutes during normal operation. The same version guards, withdrawal list,
+to the public tag listing. The object's tag name must match the release tag. This makes the release eligible at
+the next check without the 24-hour soak. An active timer checks within 3 hours 15 minutes during normal operation.
+The same version guards, withdrawal list,
 retry backoff, quarantine, lock, and rollback apply. Clients need a build with force support before they can use
 the marker.
 
@@ -229,8 +230,9 @@ The checkout's `bus` sets up the timer as part of the switch. If the installed o
 the new build sets up the timer and creates `release.json` on its first invocation. Its first check identifies the
 installed tag from the commit and installed files. On an installation with the daily timer, the new build
 rewrites and reloads it the first time the confirmed build runs on the board host, including through the timer
-service itself. `bus doctor` shows the current tag or build ID, timer availability, last check, result, retry,
-and quarantine reasons. The timer requires a systemd user manager with linger enabled. Run
+service itself. `bus doctor` shows the current tag or build ID, timer availability and setup errors, the last
+check and its result, invalid release tags, retry status, and quarantine reasons. The timer requires a systemd
+user manager with linger enabled. Run
 `loginctl enable-linger "$USER"`, then `bus auto-upgrade on` to start the timer when it was unavailable.
 Automatic upgrades record the source version, destination tag and time in
 `~/.local/state/agent-bus/auto-upgrade.json`.

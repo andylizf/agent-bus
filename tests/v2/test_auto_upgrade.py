@@ -12,6 +12,13 @@ from helpers import REPO
 from agentbus import auto_upgrade as au, cli, core, runner
 
 
+CANDIDATE_BUS = b"""import json, sys
+from pathlib import Path
+if sys.argv[1] == '_upgrade-probe':
+    print(json.dumps({'build': Path(__file__).resolve().parents[1].name, 'state_version': 1}))
+"""
+
+
 class AutoUpgrade(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -63,7 +70,8 @@ class AutoUpgrade(unittest.TestCase):
             self.assertEqual(args[-2], au.REPO)
             if self.delete_during_fetch:
                 raise core.Refused(f"git exited 128: fatal: couldn't find remote ref {args[-1]}")
-            self.fetched = self.fetch or self.tags[args[-1].removeprefix("refs/tags/")]
+            self.fetched_tag = args[-1].removeprefix("refs/tags/")
+            self.fetched = self.fetch or self.tags[self.fetched_tag]
             return ""
         if action == "rev-parse":
             return self.fetched[0 if args[3] == "FETCH_HEAD" else 1]
@@ -74,20 +82,20 @@ class AutoUpgrade(unittest.TestCase):
                 files.append(b"100644 blob withdrawn\tauto-upgrade-withdrawn")
             return b"\0".join(files) + b"\0"
         self.assertEqual(action, "cat-file")
+        if args[3] == "-t":
+            self.assertEqual(args[4], self.fetched[1])
+            return "commit"
         if args[3] == "tag":
             self.assertEqual(args[4], self.fetched[0])
-            return b"object " + self.fetched[1].encode() + b"\n\n" + self.annotations.get(args[4], b"Release\n")
+            headers = f"object {self.fetched[1]}\ntype commit\ntag {self.fetched_tag}\n\n".encode()
+            return headers + self.annotations.get(args[4], b"Release\n")
         if args[-1] == "lib":
             return b""
         if args[-1] == "withdrawn":
             return self.withdrawn
         if self.broken:
             return b"raise SystemExit(7)\n"
-        return b"""import json, sys
-from pathlib import Path
-if sys.argv[1] == '_upgrade-probe':
-    print(json.dumps({'build': Path(__file__).resolve().parents[1].name, 'state_version': 1}))
-"""
+        return CANDIDATE_BUS
 
     def check(self):
         with patch.object(au, "git", side_effect=self.fake_git):
@@ -294,8 +302,8 @@ if sys.argv[1] == '_upgrade-probe':
         shutil.copyfile(REPO / "bin" / "service-entry.py", Path(build, "bin", "service-entry.py"))
         timer = au.unit_dir() / "bus-auto-upgrade.timer"
         timer.parent.mkdir(parents=True)
-        old_schedule = "[Timer]\nOnActiveSec=15min\nOnUnitActiveSec=1d\n"
-        timer.write_text(old_schedule)
+        old_schedule = b"#\xff\n[Timer]\nOnActiveSec=15min\nOnUnitActiveSec=1d\n"
+        timer.write_bytes(old_schedule)
         core.private_dir()
         core.write_private(au.state_file(), {"pending": {"build": "v2.0.9"}})
         with patch.object(runner, "build_root", wraps=lambda path=None: build if path is None else build_root(path)), \
@@ -304,13 +312,13 @@ if sys.argv[1] == '_upgrade-probe':
                 patch.object(au, "linger_status", return_value="yes"), \
                 patch.object(runner, "sysctl", return_value=(0, "", "")) as systemctl:
             self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
-            self.assertEqual(timer.read_text(), old_schedule)
+            self.assertEqual(timer.read_bytes(), old_schedule)
             systemctl.assert_not_called()
 
             core.write_private(au.state_file(), {"upgrades": [{"build": "v2.0.9"}]})
             au.settings({"enabled": "off"})
             self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
-            self.assertEqual(timer.read_text(), old_schedule)
+            self.assertEqual(timer.read_bytes(), old_schedule)
             systemctl.assert_not_called()
 
             au.settings({"enabled": "on", "timer_interval": "3h"})
@@ -325,6 +333,7 @@ if sys.argv[1] == '_upgrade-probe':
             with patch("sys.stderr") as stderr:
                 self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
             self.assertIn("reload failed", stderr.write.call_args_list[0].args[0])
+            self.assertIn("reload failed", au.doctor(False, False)["timer_error"])
             self.assertFalse(au.settings().get("timer_interval"))
             self.assertIn(au.TIMER_SCHEDULE, timer.read_text())
 
@@ -334,9 +343,34 @@ if sys.argv[1] == '_upgrade-probe':
             self.assertEqual([call.args for call in systemctl.call_args_list],
                              [("daemon-reload",), ("enable", "--now", "bus-auto-upgrade.timer")])
             self.assertEqual(au.settings()["timer_interval"], "3h")
+            self.assertIsNone(au.doctor(False, False)["timer_error"])
             systemctl.reset_mock()
             self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
             systemctl.assert_not_called()
+
+    def test_unreadable_timer_does_not_block_release_or_adopt(self):
+        build_root = runner.build_root
+        build = build_root(core.BIN())
+        shutil.copyfile(REPO / "bin" / "service-entry.py", Path(build, "bin", "service-entry.py"))
+        core.private_dir()
+        au.confirm_manual(build)
+        timer = au.unit_dir() / "bus-auto-upgrade.timer"
+        timer.mkdir(parents=True)
+        with patch.object(runner, "build_root", wraps=lambda path=None: build if path is None else build_root(path)), \
+                patch.object(cli, "cmd_release", return_value=0) as release, \
+                patch.object(cli, "cmd_adopt", return_value=0) as adopt, \
+                patch.object(runner, "user_manager_ok", return_value=False), patch("sys.stderr"):
+            self.assertEqual(cli.main(["release", "test-run"]), 0)
+            self.assertEqual(cli.main(["adopt", "--all"]), 0)
+            release.assert_called_once()
+            adopt.assert_called_once()
+            self.assertIn(str(timer), au.doctor(False, False)["timer_error"])
+
+            timer.rmdir()
+            timer.write_bytes(b"\xff\n")
+            self.assertEqual(cli.main(["adopt", "--all"]), 0)
+            self.assertIn(au.TIMER_SCHEDULE, timer.read_text())
+            self.assertIsNone(au.doctor(False, False)["timer_error"])
 
     def test_manual_switch_from_legacy_build_bootstraps_timer(self):
         source = self.root / "upgrade-source"
@@ -359,30 +393,68 @@ if sys.argv[1] == '_upgrade-probe':
         self.assertEqual(runner.installed_build(), result["installed"])
         self.assertEqual(runner.build_release(runner.build_root(core.BIN())), {"base": "v2.0.8"})
 
+    def real_release_repo(self):
+        repo = self.root / "repo"
+        au.git("init", "--quiet", str(repo))
+        (repo / "committed").write_text("tagged tree\n")
+        bus = repo / "bin" / "bus"
+        bus.parent.mkdir()
+        bus.write_bytes(CANDIDATE_BUS)
+        bus.chmod(0o755)
+        package = repo / "lib" / "agentbus"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        git_args = ("-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.org")
+        au.git(*git_args, "add", "committed", "bin", "lib")
+        au.git(*git_args, "commit", "--quiet", "-m", "release")
+        return repo, git_args
+
     def test_real_git_peels_and_fetches_annotated_tag(self):
-        repo, src = str(self.root / "repo"), str(self.root / "fetch")
-        au.git("init", "--quiet", repo)
-        Path(repo, "committed").write_text("tagged tree\n")
-        au.git("-C", repo, "add", "committed")
-        au.git("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
-               "commit", "--quiet", "-m", "release")
-        au.git("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
-               "tag", "-a", "v2.0.9", "-m", "release")
-        au.git("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
-               "tag", "-a", "v2.0.10", "-m", "release", "-m", "agent-bus: force")
-        with patch.object(au, "REPO", Path(repo).as_uri()):
+        repo, git_args = self.real_release_repo()
+        src = str(self.root / "fetch")
+        au.git(*git_args, "tag", "-a", "v2.0.9", "-m", "release")
+        au.git(*git_args, "tag", "-a", "v2.0.10", "-m", "release", "-m", "agent-bus: force")
+        with patch.object(au, "REPO", repo.as_uri()):
             refs = au.release_refs()
             oid, commit = refs["v2.0.9"]
             self.assertNotEqual(oid, commit)
             au.fetch(src, "v2.0.9", oid, commit)
-            self.assertFalse(au.forced_tag(src, oid))
+            self.assertFalse(au.forced_tag(src, "v2.0.9", oid))
             au.fetch(src, "v2.0.10", *refs["v2.0.10"])
-            self.assertTrue(au.forced_tag(src, refs["v2.0.10"][0]))
-            au.git("-C", repo, "tag", "-d", "v2.0.9")
+            self.assertTrue(au.forced_tag(src, "v2.0.10", refs["v2.0.10"][0]))
+            au.git(*git_args, "tag", "-d", "v2.0.9")
             with self.assertRaisesRegex(au.TagDeleted, "v2.0.9 disappeared during fetch"):
                 au.fetch(str(self.root / "deleted"), "v2.0.9", oid, commit)
         self.assertFalse(Path(src, "committed").exists())
         self.assertEqual(au.git("-C", src, "show", f"{commit}:committed"), "tagged tree")
+
+    def test_lightweight_alias_of_forced_tag_must_soak(self):
+        repo, git_args = self.real_release_repo()
+        au.git(*git_args, "tag", "-a", "v2.0.7", "-m", "agent-bus: force")
+        au.git(*git_args, "tag", "v2.0.10", "refs/tags/v2.0.7")
+        with patch.object(au, "REPO", repo.as_uri()):
+            refs = au.release_refs()
+            self.assertEqual(refs["v2.0.10"], refs["v2.0.7"])
+            self.assertEqual(au.check(cli.flip), ("waiting for the 24 h soak", 0))
+            self.assertEqual(runner.installed_build(), "v2.0.8")
+            self.now += au.SOAK_S
+            self.assertEqual(au.check(cli.flip), ("upgraded v2.0.8 to v2.0.10", 0))
+
+    def test_invalid_annotated_targets_do_not_block_a_forced_release(self):
+        repo, git_args = self.real_release_repo()
+        tags = {"v2.0.10": "tree", "v2.0.11": "blob"}
+        for tag, kind in tags.items():
+            target = "HEAD^{tree}" if kind == "tree" else "HEAD:committed"
+            au.git(*git_args, "tag", "-a", tag, "-m", "agent-bus: force", target)
+        au.git(*git_args, "tag", "-a", "v2.0.9", "-m", "agent-bus: force")
+        with patch.object(au, "REPO", repo.as_uri()):
+            self.assertEqual(au.check(cli.flip), ("upgraded v2.0.8 to v2.0.9", 0))
+            invalid = {tag: f"{tag} points to a {kind}, expected a commit" for tag, kind in tags.items()}
+            self.assertEqual(au.doctor(False, False)["invalid_tags"], invalid)
+            self.assertEqual(au.check(cli.flip), ("no eligible update (invalid release tags; see bus doctor)", 0))
+            au.git(*git_args, "tag", "-f", "-a", "v2.0.11", "-m", "agent-bus: force")
+            self.assertEqual(au.check(cli.flip), ("upgraded v2.0.9 to v2.0.11", 0))
+            self.assertEqual(au.doctor(False, False)["invalid_tags"], {"v2.0.10": invalid["v2.0.10"]})
 
     def test_failed_takeover_rolls_back_and_newer_release_withdraws_older(self):
         self.tags = {"v2.0.9": ("a" * 40, "a" * 40), "v2.0.10": ("c" * 40, "b" * 40)}
