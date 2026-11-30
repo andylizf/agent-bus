@@ -268,10 +268,17 @@ def rollback(pending):
         finish(record, success=False)
 
 
+def complete(pending):
+    record = core.read_private(record_path())
+    if record and record.get("host") == core.HOST and record.get("transaction") == transaction(pending):
+        finish(record, success=True)
+
+
 def confirmed(trial, state):
     return (runner.installed_build() == trial["build"] and
-            any(e.get("build") == trial["build"] and e.get("commit") == trial["commit"]
-                and e.get("time", 0) >= trial["time"] for e in state.get("upgrades", [])))
+            (state.get("manual_trial") == trial or
+             any(e.get("build") == trial["build"] and e.get("commit") == trial["commit"]
+                 and e.get("time", 0) >= trial["time"] for e in state.get("upgrades", []))))
 
 
 def resume():

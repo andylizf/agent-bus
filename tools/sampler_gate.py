@@ -13,9 +13,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "lib"))
 
-from agentbus import core, page, sampler
+from agentbus import core, page, runner, sampler
+from sampler_gate_cleanup import cleanup
 
 
 def run(*args, env=None):
@@ -50,12 +52,12 @@ def main():
         run("bash", str(ROOT / "setup-board.sh"), board, core.HOST, "--gpus", "8", "--blocks", "3", env=env)
         bus = (sys.executable, "-IB", str(ROOT / "bin" / "bus"))
         run(*bus, "_install", "--board", board, "--src", str(ROOT), env=env)
-        subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={unit}", "-p", "Type=exec",
+        try:
+            subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Type=exec",
                         "-p", f"ConditionHost={os.uname().nodename}", "-p", "RuntimeMaxSec=60",
                         "-p", f"StandardOutput=append:{root / 'sampler.log'}", "-p", "StandardError=inherit",
                         f"--setenv=AGENT_BUS_SAMPLE_DIR={root / 'sample'}", "--", *bus, "sampler"],
-                       check=True, timeout=20)
-        try:
+                           check=True, timeout=20)
             with patch.dict(os.environ, env, clear=True):
                 first = wait_sample(0)
                 state = dict(gpus=list(range(8)))
@@ -92,7 +94,7 @@ def main():
                 print(log.read_text(), end="", flush=True)
             raise
         finally:
-            run("systemctl", "--user", "stop", unit)
+            cleanup(runner.sysctl, unit.removesuffix(".service"))
         if args.integration:
             env.update(AGENT_BUS_TEST_ROOT=str(root / "fixtures"), AGENT_BUS_TEST_REQUIRE_SYSTEMD="1")
             for selector in ("test_sampler.", "test_sampler_rollout.", "test_graphics_apps.", "test_rework3.HandoffRecovery.",

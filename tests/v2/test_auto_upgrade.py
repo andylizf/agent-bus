@@ -393,6 +393,31 @@ class AutoUpgrade(unittest.TestCase):
         self.assertEqual(runner.installed_build(), result["installed"])
         self.assertEqual(runner.build_release(runner.build_root(core.BIN())), {"base": "v2.0.8"})
 
+    def test_manual_switch_rolls_back_if_covering_sample_is_lost_after_switch(self):
+        previous = runner.build_root(core.BIN())
+        candidate = self.root / "builds" / "new"
+        (candidate / "bin").mkdir(parents=True)
+        (candidate / "bin" / "bus").touch()
+
+        def prepare(pending, bus, count):
+            self.assertEqual((runner.build_root(core.BIN()), bus, count), (previous, str(candidate / "bin" / "bus"), 8))
+            self.assertEqual(au.read_state()["pending"], pending)
+
+        def post_switch(*args, **kwargs):
+            self.assertEqual(runner.build_root(core.BIN()), str(candidate))
+            raise core.Refused("snapshot lost after switch")
+
+        with patch.object(runner, "user_manager_ok", return_value=True), \
+             patch.object(cli, "prepare_sampler", side_effect=prepare), \
+             patch.object(cli, "require_sampler", side_effect=post_switch), \
+             patch.object(au.sampler_rollout, "rollback") as cleanup, \
+             self.assertRaisesRegex(core.Refused, "snapshot lost after switch"):
+            cli.manual_cutover(str(candidate), 8)
+        cleanup.assert_called_once()
+        self.assertEqual(runner.build_root(core.BIN()), previous)
+        self.assertNotIn("pending", au.read_state())
+        self.assertNotIn("retries", au.read_state())
+
     def real_release_repo(self):
         repo = self.root / "repo"
         au.git("init", "--quiet", str(repo))

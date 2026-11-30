@@ -158,8 +158,11 @@ objection window keeps it from standing. Nothing stops a scheduled run inside it
 
 A per-user timer (`bus-adopt.timer`, every 30 seconds, on the board's host only) starts a supervisor for any run of
 yours that has none, so a killed supervisor is replaced within about 30 seconds while its job keeps running.
-`bus upgrade --build <dir>` installs a new build and points `~/.local/bin/bus` at it; each supervisor saves its state
-and execs the new build at the end of its next pass. Rolling back is the same command with the previous build.
+`bus upgrade --build <dir>` and `bin/install.sh` verify a fresh sampler snapshot covering the pinned board before
+pointing `~/.local/bin/bus` at a build that uses the sampler. Each systemd supervisor saves its state and execs
+the new build at the end of its next pass. If the sampler check or supervisor takeover fails, the transaction
+restores the previous build and cleans up the sampler it started. To switch to a previous build manually, pass
+its directory to `bus upgrade --build`.
 
 Without a user manager, as when linger is off, `bus run` supervises the job itself in the foreground. This fallback
 mode has no adoption, no updates and no `bus exec`, and a release that finds a descendant which left the job's

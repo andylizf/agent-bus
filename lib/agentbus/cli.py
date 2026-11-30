@@ -501,6 +501,46 @@ def flip(build):
     auto_upgrade.link_to_build(core.BIN(), build)
 
 
+def manual_cutover(build, count=None, conf=None):
+    if count is None:
+        flip(build)
+        if conf is not None:
+            core.save_conf(conf)
+        auto_upgrade.confirm_manual(build)
+        return
+    previous = runner.build_root(core.BIN()) if runner.installed_build() is not None else None
+    systemd = runner.user_manager_ok()
+    active = {r["id"]: r["run"] for r in auto_upgrade.live_runs() if r["mode"] == "systemd"} if systemd else {}
+    pending = dict(build=runner.build_id(build), previous=previous, commit=secrets.token_hex(16),
+                   time=auto_upgrade.wall_time(), runs=active, manual=True)
+    if conf is not None:
+        pending.update(install_conf=conf, previous_conf=core.load_conf())
+    state = auto_upgrade.read_state()
+    state["pending"] = pending
+    core.write_private(auto_upgrade.state_file(), state)
+    bus = os.path.join(build, "bin", "bus")
+    fallback = None
+    try:
+        if systemd:
+            prepare_sampler(pending, bus, count)
+        else:
+            fallback = sampler.start_fallback(bus)
+            require_sampler(bus, count, start=False, systemd=False, wait=18)
+        flip(build)
+        auto_upgrade.wait_for_takeover(pending["build"], active)
+        require_sampler(bus, count, start=False, systemd=systemd)
+        if conf is not None:
+            core.save_conf(conf)
+        auto_upgrade.confirm_manual(build, pending)
+    except (OSError, Refused) as error:
+        result = auto_upgrade.rollback(state, flip, str(error))
+        if fallback is not None and fallback.poll() is None:
+            fallback.terminate()
+            fallback.wait(timeout=10)
+        raise Refused(result) from error
+    sampler_rollout.complete(pending)
+
+
 def cmd_upgrade(a):
     with auto_upgrade.lock():
         auto_upgrade.settle(flip)
@@ -515,8 +555,10 @@ def cmd_upgrade(a):
         if before and capable and not os.path.isfile(os.path.join(prior, feature)):
             auto_upgrade.probe(build, [])
             timer = auto_upgrade.sync_timer()
-        flip(build)
-        auto_upgrade.confirm_manual(build)
+        count = None
+        if os.path.isfile(os.path.join(build, "lib", "agentbus", "sampler.py")) and core.load_conf().get("path"):
+            count = pinned_sampler_count()
+        manual_cutover(build, count)
     live = [r["id"] for r in runner.cmd_runs() if r["state"] in runner.NONTERMINAL and r.get("host") == core.HOST]
     res = dict(previous=before, installed=os.path.basename(build), supervisors=live)
     if timer is not None:
@@ -565,22 +607,29 @@ def cmd_auto_recover(a):
             lock.release()
 
 
+def pinned_sampler_count():
+    with core.Board.from_pin(core.load_conf()) as board:
+        if not board.ok or board.pending or board.host != core.HOST:
+            raise Refused("cannot verify the sampler against the pinned board")
+        return board.ngpus
+
+
+def prepare_sampler(pending, bus, count):
+    sampler_rollout.start(pending, bus, *sampler_service_unit(bus))
+    require_sampler(bus, count, start=False, systemd=True, wait=18)
+
+
 def cmd_upgrade_probe(a):
     for rid in a.runs:
         runner.state_for_supervision(rid)
     pending = auto_upgrade.read_state().get("pending") or {}
     if pending.get("build") == runner.build_id():
-        conf = core.load_conf()
-        with core.Board.from_pin(conf) as board:
-            if not board.ok or board.pending or board.host != core.HOST:
-                raise Refused("cannot verify the sampler against the pinned board")
-            count = board.ngpus
+        count = pinned_sampler_count()
         before_switch = runner.build_root(core.BIN()) != runner.build_root()
         bus = runner.own_bus()
         if before_switch:
             try:
-                sampler_rollout.start(pending, bus, *sampler_service_unit(bus))
-                require_sampler(bus, count, start=False, systemd=True, wait=18)
+                prepare_sampler(pending, bus, count)
             except (OSError, Refused):
                 sampler_rollout.rollback(pending)
                 raise
@@ -630,11 +679,7 @@ def cmd_install(a):
         if auto_upgrade.read_state().get("pending"):
             raise Refused("previous upgrade recovery is incomplete; see bus doctor")
         build = copy_build(a.src)
-        if getattr(a, "prepare_sampler", False):
-            require_sampler(os.path.join(build, "bin", "bus"), count, start=True)
-        flip(build)
-        core.save_conf(conf)
-        auto_upgrade.confirm_manual(build)
+        manual_cutover(build, count if getattr(a, "prepare_sampler", False) else None, conf)
     if a.print_host:
         print(os.uname().nodename)
     else:

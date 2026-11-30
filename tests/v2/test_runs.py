@@ -564,6 +564,7 @@ printf '%s\\n' "$event" >> "{events}"
         return src
 
     def test_upgrade_mid_run_execs_and_carries_state_then_rolls_back(self):
+        self.start_managed_sampler()
         d = self.start(SLEEP)
         before = self.state(d["id"])
         r = self.bus_json("upgrade", "--build", str(self.other_build("two")), "--json")
@@ -578,7 +579,7 @@ printf '%s\\n' "$event" >> "{events}"
         wait_for(lambda: self.state(d["id"])["supervisor"]["code"] == back["installed"], 20, what="rolled back")
         print(f"\n[upgrade] exec gap {gap:.3f} s", file=sys.stderr)
 
-    def test_auto_upgrade_confirms_real_supervisor_and_rolls_back_failed_pass(self):
+    def start_managed_sampler(self):
         # The upgrade probe verifies that the sample belongs to the managed sampler's PID.
         self.sampler_proc.terminate()
         self.sampler_proc.wait(timeout=5)
@@ -586,6 +587,9 @@ printf '%s\\n' "$event" >> "{events}"
                                          *runner.passthrough_env(), "--", PY, "-IB", self.entry_point(), "sampler"])
         self.assertEqual(rc, 0, output)
         self.wait_sample(time.monotonic())
+
+    def test_auto_upgrade_confirms_real_supervisor_and_rolls_back_failed_pass(self):
+        self.start_managed_sampler()
         d = self.start(SLEEP)
         rid = d["id"]
         before = self.state(rid)["supervisor"]["pid"]
@@ -618,12 +622,14 @@ printf '%s\\n' "$event" >> "{events}"
         self.assertEqual(self.props(d["main_unit"], "ActiveState")["ActiveState"], "active")
 
     def test_failed_exec_supervisor_exits_and_is_adopted_after_rollback(self):
+        self.start_managed_sampler()
         d = self.start(SLEEP)
         prev = runner.installed_build()
         self.assertEqual(self.state(d["id"])["supervisor"]["code"], prev)
         broken = self.other_build("broken")
         (broken / "lib" / "agentbus" / "cli.py").write_text("raise SystemExit(5)\n")
-        self.bus_json("upgrade", "--build", str(broken), "--json")
+        # Simulate an entry point selected outside the upgrade transaction.
+        cli.flip(cli.copy_build(str(broken)))
         lock = self.home / "state" / "runs" / f"{d['id']}.lock"
         wait_for(lambda: runner.lock_free(str(lock)), 20, what="the supervisor gone")
         # with the installed build broken, the rollback runs the previous build's own entry point
@@ -632,16 +638,8 @@ printf '%s\\n' "$event" >> "{events}"
         self.assertEqual(r0.returncode, 0, r0.stderr)
         back = json.loads(r0.stdout)
         self.assertEqual(back["installed"], prev, back)
-        r = self.bus_json("adopt", "--all")
-        self.assertTrue(r and r[0]["started"], r)
-        try:
-            wait_for(lambda: not runner.lock_free(str(lock)), 20, what="adopted")
-        except AssertionError:
-            u = r[0]["unit"]
-            print(subprocess.run(["systemctl", "--user", "status", u, "--no-pager", "-n", "30"], capture_output=True,
-                                 text=True).stdout, json.dumps(self.state(d["id"]).get("supervisor")),
-                  json.dumps(self.state(d["id"]).get("pass_errors")), file=sys.stderr)
-            raise
+        self.assertFalse(runner.lock_free(str(lock)))
+        self.assertEqual(self.state(d["id"])["supervisor"]["code"], prev)
         self.assertEqual(self.state(d["id"])["state"], "running")
 
     def test_newer_state_version_refused_and_owner_told(self):

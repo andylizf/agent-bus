@@ -5,7 +5,7 @@ from argparse import Namespace
 from unittest import mock
 
 from helpers import BusTest, LINUX, need_linux
-from agentbus import cli, core
+from agentbus import cli, core, runner
 
 
 def entry(user=None, **kw):
@@ -279,7 +279,8 @@ class Setup(BusTest):
         before = os.readlink(core.BIN())
         args = Namespace(board=str(self.root), board_owner=None, src=str(__import__("helpers").REPO),
                          prepare_sampler=True, print_host=False)
-        with mock.patch.object(cli, "require_sampler", side_effect=core.Refused("snapshot unavailable")), \
+        with mock.patch.object(runner, "user_manager_ok", return_value=False), \
+             mock.patch.object(cli, "require_sampler", side_effect=core.Refused("snapshot unavailable")), \
              mock.patch.object(cli, "flip") as flip, self.assertRaisesRegex(core.Refused, "snapshot unavailable"):
             cli.cmd_install(args)
         flip.assert_not_called()

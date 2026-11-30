@@ -256,8 +256,9 @@ def start_fallback(bus):
         log = os.open(private_dir(local_dir()) / "sampler.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND |
                       os.O_NOFOLLOW, 0o600)
         try:
-            subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--guard-fd", str(fd)],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
+            return subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--guard-fd", str(fd)],
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                                    pass_fds=(fd,))
         finally:
             os.close(log)
     finally:

@@ -15,6 +15,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+from sampler_gate_cleanup import cleanup
 
 
 def command(*args, env=None, timeout=90):
@@ -107,7 +110,7 @@ def transaction(previous, *, fail, interrupt_cleanup):
     print(json.dumps(dict(result=result, rc=rc, candidate_selected=selected)))
 
 
-def gate(previous):
+def gate(previous, manual=None):
     sys.path.insert(0, str(ROOT / "lib"))
     from agentbus import cli, core, runner, sampler, sampler_rollout
 
@@ -182,6 +185,36 @@ def gate(previous):
                     assert fd is not None, "trial writer still holds the sampler lock"
                     os.close(fd)
 
+                if manual:
+                    if manual == "upgrade":
+                        switch = (sys.executable, "-IB", str(ROOT / "bin" / "bus"), "upgrade",
+                                  "--build", str(ROOT), "--json")
+                    else:
+                        switch = ("bash", str(ROOT / "bin" / "install.sh"), "--board", board, "--no-timer",
+                                  "--no-auto-upgrade")
+                    set_driver(spec, [])
+                    rejected = subprocess.run(switch, env=env, capture_output=True, text=True, timeout=90)
+                    assert rejected.returncode and "GPU sampler did not publish" in rejected.stderr, rejected
+                    assert runner.installed_build() == old
+                    assert runner.unit_props(info["main_unit"], *fields) == before
+                    stopped_writer()
+                    assert not unit_file.exists() and not sampler_rollout.record_path().exists()
+
+                    set_driver(spec, gpus)
+                    command(*switch, env=env)
+                    installed = runner.installed_build()
+                    assert installed != old and enabled()
+                    assert runner.load_state(rid)["supervisor"]["code"] == installed
+                    assert runner.unit_props(info["main_unit"], *fields) == before
+                    snapshot = sampler.read()
+                    assert set(sampler.index(snapshot)) == {0, 1}, snapshot
+                    assert runner.unit_props(unit, "MainPID")["MainPID"] == str(snapshot["pid"])
+                    release = json.loads(command(*bus, "release", rid, "--wait", "40", "--json", env=env))
+                    assert release["released"], release
+                    print(json.dumps(dict(path=manual, refused_unready=True, sampler_enabled=True,
+                                          gpu_count=2, release=True)), flush=True)
+                    return
+
                 for when in ("before", "after"):
                     failure = fail_trial(when)
                     stopped_writer()
@@ -249,12 +282,7 @@ def gate(previous):
                                       startup_recovered=True,
                                       age_s=round(age, 3), gpu_count=2, release=release["released"])), flush=True)
             finally:
-                units = runner.sysctl("list-units", "--all", "--plain", "--no-legend", prefix + "*")[1]
-                for line in units.splitlines():
-                    unit = line.split()[0]
-                    if unit.startswith(prefix) and unit.endswith((".scope", ".service", ".slice")):
-                        runner.sysctl("stop", unit)
-                runner.sysctl("--runtime", "disable", cli.sampler_service_name())
+                cleanup(runner.sysctl, prefix, cli.sampler_service_name())
 
 
 if __name__ == "__main__":
@@ -264,10 +292,11 @@ if __name__ == "__main__":
     parser.add_argument("--fail", choices=("before", "after", "activation"), help=argparse.SUPPRESS)
     parser.add_argument("--crash-probe", nargs="+", help=argparse.SUPPRESS)
     parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--manual", choices=("upgrade", "install"), help="exercise a manual installation path")
     args = parser.parse_args()
     if args.crash_probe:
         crash_probe(Path(args.crash_probe[0]), args.crash_probe[1:])
     elif args.transaction:
         transaction(args.previous.resolve(), fail=args.fail, interrupt_cleanup=args.interrupt_cleanup)
     else:
-        gate(args.previous.resolve())
+        gate(args.previous.resolve(), args.manual)

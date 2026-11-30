@@ -387,10 +387,13 @@ def build_confirmed(state, build):
     return state.get("manual_build") == build or any(e.get("build") == build for e in state.get("upgrades", []))
 
 
-def confirm_manual(build):
+def confirm_manual(build, pending=None):
     """Record an explicit install or upgrade while its caller holds the upgrade lock."""
     state = read_state()
     state["manual_build"] = runner.build_id(build)
+    if pending is not None:
+        state["manual_trial"] = sampler_rollout.transaction(pending)
+        del state["pending"]
     core.write_private(state_file(), state)
     return state
 
@@ -430,21 +433,32 @@ def rollback(state, flip, reason):
     pending = state["pending"]
     if "failure" not in pending:
         pending["failure"] = reason
-        pending["failure_result"] = record_failure(state, pending["to"], pending["commit"], pending["build"], reason)
+        pending["failure_result"] = (f"manual switch failed: {reason}" if pending.get("manual") else
+                                     record_failure(state, pending["to"], pending["commit"], pending["build"], reason))
     result = pending.get("failure_result") or state["last_result"]
     state["last_result"] = result
     core.write_private(state_file(), state)
     try:
         previous = pending["previous"]
-        current = runner.build_root(core.BIN())
-        if current != previous and os.path.basename(current) == pending["build"]:
-            flip(previous)
+        current = runner.build_root(core.BIN()) if runner.installed_build() is not None else None
+        if current is not None and current != previous and os.path.basename(current) == pending["build"]:
+            if previous is None:
+                Path(core.BIN()).unlink()
+            else:
+                flip(previous)
         elif current != previous:
             # The operator used another entry point while the trial was pending.
             state["last_result"] = f"{result}; kept operator-selected build {os.path.basename(current)}"
+            sampler_rollout.rollback(pending)
             del state["pending"]
             core.write_private(state_file(), state)
             return state["last_result"]
+        if "install_conf" in pending and core.load_conf() == pending["install_conf"]:
+            if pending["previous_conf"] != pending["install_conf"]:
+                if pending["previous_conf"]:
+                    core.save_conf(pending["previous_conf"])
+                else:
+                    Path(core.CONFIG(), "board.conf").unlink(missing_ok=True)
         restored_at_ns = time.monotonic_ns()
         active = pending.get("runs")
         if active is None:
