@@ -24,6 +24,22 @@ class PartialReleaseRecomputed(BusTest):
 
 
 class EscapeIdentity(BusTest):
+    def test_live_slice_is_attributed_before_its_path_is_saved(self):
+        other = f"{core.USER}-20261130-000000-other"
+        unit = core.unit_name(other) + ".slice"
+        path = "/user.slice/agentbus.slice/" + unit
+        core.write_private(runner.state_path(other), dict(id=other, state="starting", mode="systemd", host=core.HOST,
+                                                         units={"slice": unit, "cgroup_path": None}))
+        with mock.patch.object(runner, "cgroup_of", return_value=path) as lookup, \
+                mock.patch.object(core, "proc_cgroup", side_effect=[path + "/main.service", "/session.scope"]):
+            attribute = runner.other_runs_attribution("releasing")
+            self.assertEqual(attribute(42), other)
+            self.assertIsNone(attribute(43))
+            lookup.assert_called_once_with(unit)
+        with mock.patch.object(runner, "cgroup_of", return_value=None), \
+                mock.patch.object(core, "proc_cgroup", return_value=path + "/main.service"):
+            self.assertIsNone(runner.other_runs_attribution("releasing")(42))
+
     @unittest.skipUnless(LINUX, "pidfd")
     def test_a_process_that_exits_during_the_check_is_not_recorded(self):
         sup = runner.Supervisor(f"{core.USER}-20261124-000000-e")

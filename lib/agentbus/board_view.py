@@ -1,6 +1,7 @@
 """Board layout ported from tools/board_page.py at bff1824."""
 
 import html
+from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -70,12 +71,13 @@ def gpu_status(g, entries):
         return "unknown", "Unavailable"
     if not in_use(g):
         return ("claimed", "Claimed") if entries else ("free", "Free")
-    owners = {e["user"] for e in entries}
     named = [u for u in g["users"] if u != UNKNOWN]
     if not named:
         return "unattributed", "In use, owner unknown"
-    if any(u not in owners for u in g["users"]):
+    if any(occupant_kind(u, entries) == "off" for u in named):
         return "offboard", "Not on board"
+    if UNKNOWN in g["users"]:
+        return "unattributed", "In use, some owners unknown"
     return "busy", "In use"
 
 
@@ -83,7 +85,7 @@ def occupant_kind(user, entries):
     """How a user on a GPU is shown: scheduled (prominent), backfill (muted), off-board or unknown (warnings)."""
     if user == UNKNOWN:
         return "unknown"
-    mine = [e for e in entries if e["user"] == user]
+    mine = [e for e in entries if e["user"] == user and e["state"] != "needs-reconcile"]
     if not mine:
         return "off"
     return "scheduled" if any(e["protected"] for e in mine) else "backfill"
@@ -118,6 +120,7 @@ def spark(usage, gpu, now, span_s):
 def tile(g, entries, slot, usage, now, span_s):
     occ = occupants(g)
     mine = [e for e in entries if g["gpu"] in e["gpus"]]
+    active = [e for e in mine if e["state"] != "needs-reconcile"]
     state, label = gpu_status(g, mine)
     total = g["total_mb"]
     segs = []
@@ -144,7 +147,7 @@ def tile(g, entries, slot, usage, now, span_s):
         who.append('<li class="who unknown"><span class="dot" style="--c:var(--crit)"></span>'
                    '<span class="name">No process listed</span><span class="flag">Owner unknown</span></li>')
     tasks = []
-    for e in sorted(mine, key=lambda entry: not entry["protected"]):
+    for e in sorted(active, key=lambda entry: not entry["protected"]):
         kind = e["class"]
         treatment = "scheduled" if e["protected"] else "backfill"
         display = "Scheduled" if e["protected"] else "Scheduled · backfill now" if kind == "scheduled" else "Backfill"
@@ -160,14 +163,17 @@ def tile(g, entries, slot, usage, now, span_s):
         else:
             until = f'until {clock(e["until"], e["until"] - now > 12 * 3600)}' if e["until"] else ""
         note = f'<p class="task-text">{esc(e["note"])}</p>' if e["note"] else ""
-        # A scheduled run names its owner; a backfill line is the chip and its end, the name is already above.
-        owner = (f'<span class="dot" style="--c:var(--u{slot[e["user"]]})"></span><b>{esc(e["user"])}</b> '
-                 if e["protected"] or not any(u == e["user"] for u, _ in occ) else "")
+        owner = f'<span class="dot" style="--c:var(--u{slot[e["user"]]})"></span><b>{esc(e["user"])}</b> '
         tasks.append(f'<div class="task {treatment}"><div class="task-meta">{owner}{"".join(tags)}'
                      f'<span class="until">{until}</span></div>{note}</div>')
+    for user, count in Counter(e["user"] for e in mine if e["state"] == "needs-reconcile").items():
+        tasks.append(f'<div class="task"><div class="task-meta">'
+                     f'<span class="dot" style="--c:var(--u{slot[user]})"></span><b>{esc(user)}</b> '
+                     f'<span class="tag warn">Held for reconciliation</span>'
+                     f'<span>{count} {"entry" if count == 1 else "entries"}</span></div></div>')
     util = "–" if g["util"] is None else f'{g["util"]}<small>%</small>'
     mem = f'<b>{gib(g["mem_mb"]):.0f}</b> / {gib(total):.0f} GiB' if total else "Memory unavailable"
-    status = " has-scheduled" if any(e["protected"] for e in mine) else " backfill-only" if mine else ""
+    status = " has-scheduled" if any(e["protected"] for e in active) else " backfill-only" if active else ""
     return f'''<article class="tile {state}{status}" aria-label="GPU {g["gpu"]}, {label}">
   <header class="tile-head"><h3>GPU {g["gpu"]}</h3><span class="state-pill {state}">{label}</span></header>
   <ul class="whos">{"".join(who)}</ul>
@@ -216,6 +222,8 @@ def calendar(data, slot, now):
                 rows[g].append(dict(kind="book", a=b["start"], b=b["end"], user=b["user"], state=b["state"],
                                     label=b["user"], note=b.get("note", "")))
     for e in data["entries"]:
+        if e["state"] == "needs-reconcile":
+            continue
         end = max(e["until"] or now, now)
         start = min(e["started"] or now, now)
         kind = "scheduled" if e["protected"] else "backfill"
@@ -224,9 +232,9 @@ def calendar(data, slot, now):
                 rows[g].append(dict(kind=kind, a=start, b=end, user=e["user"], label=e["user"],
                                     note=e["note"], e=e))
     for g in data["gpus"]:
-        board = {e["user"] for e in data["entries"] if g["gpu"] in e["gpus"]}
+        entries = [e for e in data["entries"] if g["gpu"] in e["gpus"]]
         for u, mb in occupants(g):
-            if u not in board:
+            if occupant_kind(u, entries) in ("off", "unknown"):
                 rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600,
                                            user=u, label=u, mb=mb))
         if g["available"] and in_use(g) and not g["users"]:

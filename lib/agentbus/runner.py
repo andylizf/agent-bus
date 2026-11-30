@@ -478,6 +478,7 @@ def other_runs_attribution(rid):
     """pid -> the id of another live run of this user that its own records show the pid belongs to (in its slice, a
     recorded escape of it, or its fallback process group), else None."""
     others = []
+    paths = {}
     for name in os.listdir(runs_dir()):
         if not name.endswith(".json") or name.endswith((".job.json", ".admit.json")) or name[:-5] == rid:
             continue
@@ -488,8 +489,17 @@ def other_runs_attribution(rid):
     def attr(pid):
         cg = None if test_unreadable(pid) else core.proc_cgroup(pid)
         for st in others:
-            if st.get("mode") == "systemd" and cg and in_tree(cg, (st.get("units") or {}).get("cgroup_path")):
-                return st["id"]
+            if st.get("mode") == "systemd" and cg:
+                units = st.get("units") or {}
+                path = units.get("cgroup_path")
+                slice_unit = units.get("slice")
+                # The job can reach the GPU before its launcher saves the slice path.
+                if not path and slice_unit in cg.split("/"):
+                    if slice_unit not in paths:
+                        paths[slice_unit] = cgroup_of(slice_unit)
+                    path = paths[slice_unit]
+                if in_tree(cg, path):
+                    return st["id"]
             rec = (st.get("escaped") or {}).get(str(pid))
             if rec and core.identity_alive(rec):
                 return st["id"]
@@ -538,8 +548,8 @@ def _gpu_release_check(rid, gpus, confirmed):
             other.append(f"{pid}:{core.owner_name(uid)}")
         elif any(c["pid"] == pid and core.identity_state(c) == "alive" for c in confirmed):
             other.append(f"{pid}:{core.USER} (confirmed not this run)")
-        elif attr(pid):
-            other.append(f"{pid}:{core.USER} ({attr(pid)})")
+        elif (run := attr(pid)):
+            other.append(f"{pid}:{core.USER} ({run})")
         else:
             mine.append(pid)
             gpu_check_result.setdefault(by_uuid[uuid], set()).add(pid)
@@ -1190,13 +1200,22 @@ class Supervisor:
         clear, mine, other, err = gpu_release_check(self.rid, gpus, confirmed)
         held = dict(getattr(gpu_release_check, "held", {}) or {}) if mine else {}
         unres = s.setdefault("unresolved", {})
-        for pid in mine:                     # remembered by identity until it exits or the owner confirms it
+        for pid in mine:                     # keep the identity until exit, attribution, or owner confirmation
             ident = core.proc_identity(pid)
             if ident and str(pid) not in unres:
                 unres[str(pid)] = ident
-        for k in list(unres):
-            if int(k) in confirmed_now or core.identity_gone(unres[k]):   # unknown stays: never read as an exit
+        attribution = None
+        for k, ident in list(unres.items()):
+            pid = int(k)
+            state = core.identity_state(ident)
+            if pid in confirmed_now or state == "gone":
                 del unres[k]
+            elif state == "alive" and not err and pid not in mine:
+                # A hold survives the process leaving the GPU. Another run can settle the same identity.
+                if attribution is None:
+                    attribution = other_runs_attribution(self.rid)
+                if attribution(pid) and core.identity_state(ident) == "alive":
+                    del unres[k]
         alive_unres = sorted(int(k) for k in unres)
         if alive_unres and not err:
             clear = False                   # alive anywhere, on a GPU now or not: the run is not released

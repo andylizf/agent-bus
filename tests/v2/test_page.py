@@ -102,13 +102,13 @@ class Page(unittest.TestCase):
         self.assertRegex(t, r'class="task scheduled"><div class="task-meta"><span class="dot"[^>]*></span><b>bob</b>')
         self.assertRegex(t, r'<span class="until">\d\d:\d\d[^<]*\d\d:\d\d</span>')
 
-    def test_backfill_tile_is_muted_and_does_not_repeat_the_name(self):
+    def test_backfill_tile_is_muted_and_names_its_owner(self):
         t = tiles(page.render(sample()))[1]
         self.assertIn('class="tile busy backfill-only"', t)
         self.assertIn('<li class="who backfill">', t)
         self.assertIn('class="seg backfill"', t)
         task = t[t.index('class="task backfill"'):]
-        self.assertNotIn("alice", task)
+        self.assertIn("<b>alice</b>", task)
         self.assertIn('<span class="tag backfill">Backfill</span>', task)
         self.assertIn("until ", task)
         self.assertNotIn("Not on board", t)
@@ -140,6 +140,33 @@ class Page(unittest.TestCase):
         self.assertIn('<b>0</b> of 4 free', body)
         self.assertIn('class="blk unreg unknown', body)
 
+    def test_mixed_known_and_unknown_use_is_not_evidence_of_off_board_use(self):
+        data = sample()
+        data["gpus"][1]["users"]["Unknown user"] = 4800
+        t = tiles(page.render(data))[1]
+        self.assertIn('aria-label="GPU 1, In use, some owners unknown"', t)
+        self.assertIn('<li class="who backfill">', t)
+        self.assertIn('<span class="flag">Owner unknown</span>', t)
+        self.assertNotIn("Not on board", t)
+
+    def test_reconciliation_holds_outlive_the_estimated_end(self):
+        data = sample()
+        data["gpus"][1].update(users={}, mem_mb=0, util=0)
+        hold = dict(data["entries"][0], state="needs-reconcile", until=data["t"] - 300)
+        data["entries"] = [hold, dict(hold, until=data["t"] + 300)]
+        body = page.render(data)
+        t = tiles(body)[1]
+        self.assertIn('aria-label="GPU 1, Claimed"', t)
+        self.assertIn("<b>alice</b>", t)
+        self.assertEqual(t.count("Held for reconciliation"), 1)
+        self.assertIn("2 entries", t)
+        self.assertNotIn("until ", t)
+        self.assertNotIn('class="blk backfill', body)
+        self.assertEqual(page.public_feed(data)["entries"][0]["state"], "needs-reconcile")
+
+        data["gpus"][1].update(users={"alice": 23000}, mem_mb=23000, util=50)
+        self.assertIn('aria-label="GPU 1, Not on board"', tiles(page.render(data))[1])
+
     def test_public_feed_exposes_only_display_fields(self):
         data = sample()
         data["gpus"][0]["users"]["192.0.2.10"] = 100
@@ -150,7 +177,7 @@ class Page(unittest.TestCase):
         feed = page.public_feed(data)
         self.assertEqual(set(feed), {"t", "board", "gpus", "entries", "bookings"})
         self.assertEqual(set(feed["gpus"][0]), {"gpu", "mem_mb", "total_mb", "util", "users", "available"})
-        self.assertEqual(set(feed["entries"][0]), {"gpus", "user", "started", "until", "kind"})
+        self.assertEqual(set(feed["entries"][0]), {"gpus", "user", "started", "until", "kind", "state"})
         self.assertEqual(set(feed["bookings"][0]), {"gpus", "user", "start", "end", "state", "objection_close"})
         self.assertEqual(feed["board"], "/test/board")
         self.assertEqual(feed["gpus"][0]["users"], {"bob": 23000, "Unknown user": 300})

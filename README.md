@@ -99,8 +99,9 @@ merely shares one with the job is left alone.
 `nvidia-smi` answers and shows no process of yours on the run's GPUs except those another live run of yours owns by
 its own records. Until then the requester reads "stopping, not yet free" with what remains; a failed `nvidia-smi`
 query counts as not free. A process of yours on one of the GPUs that no run's records explain puts the run in
-`needs-reconcile`: the GPUs without such a process are released and reported free of this job, the others stay
-claimed, and you either stop that process or confirm it is not this run's with `bus reconcile <id> --confirm <pid>`.
+`needs-reconcile`: the GPUs without such a process are released and reported free of this job. The others stay
+claimed until the process exits, bus verifies that another live run owns it, or you confirm it is outside this run
+with `bus reconcile <id> --confirm <pid>`.
 
 Work started later inside a running job joins only through `bus exec <id> --run <generation> -- <command>`, which
 admits it before its scope starts in the slice; inside the new scope the command runs only if that admission still

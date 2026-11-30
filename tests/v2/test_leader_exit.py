@@ -75,6 +75,31 @@ class LeaderExit(unittest.TestCase):
         self.slice_props["ActiveState"] = "inactive"
         self.step()
 
+    def test_unresolved_process_clears_when_a_live_run_can_claim_its_identity(self):
+        self.set_populated(False)
+        pid = 42
+        ident = {"pid": pid, "boot_id": "boot", "ticks": 17}
+        self.patch(core, "proc_identity", return_value=ident)
+        identity = self.patch(core, "identity_state", return_value="alive")
+        other = "other-run"
+        path = "/agentbus-other.slice"
+        cgroup = self.patch(core, "proc_cgroup", return_value="/session.scope")
+        core.write_private(runner.state_path(other), dict(id=other, host=core.HOST, state="running",
+                           mode="systemd", units={"cgroup_path": path}))
+        self.gpu.return_value = (False, [pid], [], None)
+        self.gpu.held = {1: [pid]}
+        self.assertFalse(self.sup.verify()[0])
+        self.assertEqual(self.sup.s["unresolved"], {str(pid): ident})
+
+        self.gpu.return_value = (True, [], [], None)
+        self.assertFalse(self.sup.verify()[0])  # Gone from the GPU, still alive in the login session.
+        cgroup.return_value = path + "/job.service"
+        identity.return_value = "unknown"
+        self.assertFalse(self.sup.verify()[0])
+        identity.return_value = "alive"
+        self.assertEqual(self.sup.verify(), (True, []))
+        self.assertEqual(self.sup.s["unresolved"], {})
+
     def test_term_then_kill_with_adoption_and_gpu_verification(self):
         child = self.group / "child"
         child.mkdir()

@@ -58,13 +58,13 @@ test("a scheduled tile names its owner and window", () => {
   assert.match(t, /<span class="until">\d\d:\d\d–[^<]*\d\d:\d\d<\/span>/);
 });
 
-test("a backfill tile is muted and does not repeat the name", () => {
+test("a backfill tile is muted and names its owner", () => {
   const t = render(reading()).tiles[1];
   assert.match(t, /class="tile busy backfill-only"/);
   assert.match(t, /<li class="who backfill">/);
   assert.match(t, /class="seg backfill"/);
   const task = t.slice(t.indexOf('class="task backfill"'));
-  assert.doesNotMatch(task, /bob/);
+  assert.match(task, /<b>bob<\/b>/);
   assert.match(task, /<span class="tag backfill">Backfill<\/span>/);
   assert.match(task, /until /);
 });
@@ -96,4 +96,31 @@ test("a GPU in use with no owner is never Free", () => {
   assert.match(summary, /class="chip alert unattributed"><b>2<\/b> GPUs in use, owner unknown/);
   assert.match(summary, /<b>0<\/b> of 4 free/);
   assert.match(calendar, /class="blk unreg unknown/);
+});
+
+test("mixed known and unknown use keeps the known user on board", () => {
+  const data = reading();
+  data.gpus[1].users["Unknown user"] = 4800;
+  const { tiles } = render(data);
+  assert.match(tiles[1], /aria-label="GPU 1, In use, some owners unknown"/);
+  assert.match(tiles[1], /<li class="who backfill">/);
+  assert.match(tiles[1], /<span class="flag">Owner unknown<\/span>/);
+  assert.doesNotMatch(tiles[1], /Not on board/);
+});
+
+test("reconciliation holds outlive the estimated end", () => {
+  const data = reading();
+  data.gpus[1] = gpu(1, 0, 0, {});
+  const hold = { ...data.entries[1], state: "needs-reconcile", until: T - H / 2 };
+  data.entries = [hold, { ...hold, until: T + H }];
+  const { tiles, calendar } = render(data);
+  assert.match(tiles[1], /aria-label="GPU 1, Claimed"/);
+  assert.match(tiles[1], /<b>bob<\/b>/);
+  assert.equal(tiles[1].match(/Held for reconciliation/g).length, 1);
+  assert.match(tiles[1], /2 entries/);
+  assert.doesNotMatch(tiles[1], /until /);
+  assert.doesNotMatch(calendar, /class="blk backfill/);
+
+  data.gpus[1] = gpu(1, 80000, 90, { bob: 79900 });
+  assert.match(render(data).tiles[1], /aria-label="GPU 1, Not on board"/);
 });

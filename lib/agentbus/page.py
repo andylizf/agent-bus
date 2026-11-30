@@ -184,7 +184,8 @@ def public_feed(data):
         gpus.append(dict(gpu=gpu["gpu"], mem_mb=gpu["mem_mb"], total_mb=gpu["total_mb"],
                          util=gpu["util"], users=users, available=gpu["available"]))
     entries = [dict(user=netid(entry["user"]), gpus=entry["gpus"], started=entry["started"], until=entry["until"],
-                    kind="scheduled" if entry["protected"] else "backfill") for entry in data["entries"]]
+                    state=entry["state"], kind="scheduled" if entry["protected"] else "backfill")
+               for entry in data["entries"]]
     bookings = [dict(user=netid(booking["user"]), gpus=booking["gpus"], start=booking["start"], end=booking["end"],
                      state=booking["state"], objection_close=booking["objection_close"])
                 for booking in data["bookings"] if booking["state"] in BOOKING_STATES]

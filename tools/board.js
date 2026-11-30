@@ -34,17 +34,17 @@ const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.mem_mb > IN_USE_MB
 function gpuStatus(gpu, entries) {
   if (!gpu.available) return ["unknown", "Unavailable"];
   if (!inUse(gpu)) return entries.length ? ["claimed", "Claimed"] : ["free", "Free"];
-  const owners = new Set(entries.map(entry => entry.user));
-  const users = Object.keys(gpu.users);
-  if (!users.some(user => user !== UNKNOWN)) return ["unattributed", "In use, owner unknown"];
-  if (users.some(user => !owners.has(user))) return ["offboard", "Not on board"];
+  const users = Object.keys(gpu.users).filter(user => user !== UNKNOWN);
+  if (!users.length) return ["unattributed", "In use, owner unknown"];
+  if (users.some(user => occupantKind(user, entries) === "off")) return ["offboard", "Not on board"];
+  if (Object.hasOwn(gpu.users, UNKNOWN)) return ["unattributed", "In use, some owners unknown"];
   return ["busy", "In use"];
 }
 
 // Scheduled owners are prominent, backfill is muted, off-board and unknown use are warnings.
 function occupantKind(user, entries) {
   if (user === UNKNOWN) return "unknown";
-  const mine = entries.filter(entry => entry.user === user);
+  const mine = entries.filter(entry => entry.user === user && entry.state !== "needs-reconcile");
   if (!mine.length) return "off";
   return mine.some(entry => kindOf(entry) === "scheduled") ? "scheduled" : "backfill";
 }
@@ -66,6 +66,7 @@ function colors(data) {
 function tile(gpu, entries, slots, now) {
   const users = grouped(gpu);
   const [state, label] = gpuStatus(gpu, entries);
+  const active = entries.filter(entry => entry.state !== "needs-reconcile");
   const colour = user => user === UNKNOWN ? "var(--crit)" : slots.get(user);
   const flags = { off: '<span class="flag">Not on board</span>', unknown: '<span class="flag">Owner unknown</span>' };
   let occupants = users.map(([user, mb]) => {
@@ -87,19 +88,25 @@ function tile(gpu, entries, slots, now) {
     <span class="seg unknown" style="width:${100 * unlisted / gpu.total_mb}%;--c:var(--crit)"
       title="No process listed: ${gib(unlisted)} GiB"></span>`;
   }
-  const listed = new Set(users.map(([user]) => user));
-  const tasks = [...entries].sort((a, b) => kindOf(b).localeCompare(kindOf(a))).map(entry => {
+  const owner = user => `<span class="dot" style="--c:${colour(user)}"></span><b>${esc(user)}</b>`;
+  const tasks = active.sort((a, b) => kindOf(b).localeCompare(kindOf(a))).map(entry => {
     const kind = kindOf(entry);
     const until = entry.until ? kind === "scheduled" && entry.started
       ? windowText(entry.started, entry.until, now) : `until ${readableTime(entry.until, now)}` : "End unknown";
-    // A scheduled run names its owner; a backfill line is the chip and its end, the name is already above.
-    const owner = kind === "scheduled" || !listed.has(entry.user)
-      ? `<span class="dot" style="--c:${slots.get(entry.user)}"></span><b>${esc(entry.user)}</b>` : "";
-    return `<div class="task ${kind}"><div class="task-meta">${owner}<span class="tag ${kind}">${kindLabel(entry)}</span>
+    return `<div class="task ${kind}"><div class="task-meta">${owner(entry.user)}<span class="tag ${kind}">${kindLabel(entry)}</span>
       <span class="until">${until}</span></div></div>`;
-  }).join("");
-  const scheduled = entries.some(entry => kindOf(entry) === "scheduled");
-  const role = scheduled ? " has-scheduled" : entries.length ? " backfill-only" : "";
+  });
+  const holds = new Map();
+  for (const entry of entries) {
+    if (entry.state === "needs-reconcile") holds.set(entry.user, (holds.get(entry.user) || 0) + 1);
+  }
+  for (const [user, count] of holds) {
+    tasks.push(`<div class="task"><div class="task-meta">${owner(user)}
+      <span class="tag warn">Held for reconciliation</span>
+      <span>${count} ${count === 1 ? "entry" : "entries"}</span></div></div>`);
+  }
+  const scheduled = active.some(entry => kindOf(entry) === "scheduled");
+  const role = scheduled ? " has-scheduled" : active.length ? " backfill-only" : "";
   const used = gpu.total_mb ? `<b>${gib(gpu.mem_mb, 0)}</b> / ${gib(gpu.total_mb, 0)} GiB` : "Memory unavailable";
   const util = gpu.util === null ? "–" : `${Number(gpu.util)}<small>%</small>`;
   return `<article class="tile ${state}${role}" aria-label="GPU ${Number(gpu.gpu)}, ${label}">
@@ -107,7 +114,7 @@ function tile(gpu, entries, slots, now) {
     <ul class="whos">${occupants}</ul>
     <div class="gauge"><div class="meter" role="img" aria-label="GPU ${Number(gpu.gpu)} memory by user">${segments}</div>
       <div class="meter-legend"><span class="memtext">${used}</span>
-        <span class="util"><span class="util-num">${util}</span> util</span></div></div>${tasks}</article>`;
+        <span class="util"><span class="util-num">${util}</span> util</span></div></div>${tasks.join("")}</article>`;
 }
 
 function warnings(data, entries) {
@@ -144,18 +151,18 @@ function calendar(data, slots) {
 
   const rows = data.gpus.map(gpu => {
     const entries = data.entries.filter(entry => entry.gpus.includes(gpu.gpu));
-    const owners = new Set(entries.map(entry => entry.user));
     const items = data.bookings.filter(b => b.gpus.includes(gpu.gpu) && b.end > t0 && b.start < t1)
       .map(b => ({ a: b.start, b: b.end, user: b.user, type: "book", state: b.state, label: stateText(b.state),
         detail: windowText(b.start, b.end, now) }));
     for (const entry of entries) {
+      if (entry.state === "needs-reconcile") continue;
       const a = Math.min(entry.started || now, now);
       const b = Math.max(entry.until || now, now);
       items.push({ a, b, user: entry.user, type: kindOf(entry), label: kindLabel(entry),
         detail: entry.until ? windowText(a, entry.until, now) : "End unknown" });
     }
     for (const [user, mb] of grouped(gpu)) {
-      if (!owners.has(user)) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg",
+      if (["off", "unknown"].includes(occupantKind(user, entries))) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg",
         label: user === UNKNOWN ? "Owner unknown" : "Not on board", detail: `${gib(mb)} GiB on GPU ${gpu.gpu}, end unknown` });
     }
     if (gpu.available && inUse(gpu) && !Object.keys(gpu.users).length) items.push({ a: now, b: now + 3 * HOUR,
