@@ -579,6 +579,13 @@ printf '%s\\n' "$event" >> "{events}"
         print(f"\n[upgrade] exec gap {gap:.3f} s", file=sys.stderr)
 
     def test_auto_upgrade_confirms_real_supervisor_and_rolls_back_failed_pass(self):
+        # The upgrade probe verifies that the sample belongs to the managed sampler's PID.
+        self.sampler_proc.terminate()
+        self.sampler_proc.wait(timeout=5)
+        rc, output = runner.systemd_run(["--collect", "-p", "Type=exec", f"--unit={cli.sampler_service_name()}",
+                                         *runner.passthrough_env(), "--", PY, "-IB", self.entry_point(), "sampler"])
+        self.assertEqual(rc, 0, output)
+        self.wait_sample(time.monotonic())
         d = self.start(SLEEP)
         rid = d["id"]
         before = self.state(rid)["supervisor"]["pid"]

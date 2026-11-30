@@ -10,6 +10,8 @@ from pathlib import Path
 from . import core, runner
 from .core import Refused
 
+TRIAL_ENV = "AGENT_BUS_SAMPLER_TRIAL"
+
 
 def record_path():
     return Path(core.STATE(), "sampler-trial.json")
@@ -27,7 +29,7 @@ def ctl(*args):
 
 def service_state(name):
     rc, out, err = runner.sysctl("show", name, "-pLoadState", "-pUnitFileState", "-pActiveState",
-                                 "-pFragmentPath", "-pInvocationID", timeout=4)
+                                 "-pFragmentPath", "-pInvocationID", "-pMainPID", "-pJob", timeout=4)
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     # systemctl may return nonzero for an absent unit while still reporting its explicit load state.
     if not props.get("LoadState") or (rc and props["LoadState"] != "not-found"):
@@ -55,6 +57,46 @@ def file_state(path):
 def invocation(props):
     value = props.get("InvocationID")
     return value if value and value != "0" * 32 else None
+
+
+def marker_content(record):
+    return f"[Service]\nEnvironment={TRIAL_ENV}={record['token']}\n"
+
+
+def add_marker(record):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{core.UID}")
+    marker = runtime / "systemd" / "user" / (record["name"] + ".d") / f"90-trial-{record['token']}.conf"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    record["marker"] = str(marker)
+    save(record)
+    with marker.open("x") as stream:
+        stream.write(marker_content(record))
+    ctl("daemon-reload")
+
+
+def remove_marker(record):
+    if "marker" not in record:
+        return
+    marker = Path(record["marker"])
+    identity, content = file_state(marker)
+    # A crash can leave a partially written marker before the first daemon-reload.
+    if identity is not None and content is not None and marker_content(record).startswith(content):
+        marker.unlink()
+    ctl("daemon-reload")
+
+
+def marked_invocation(record, props):
+    expected = invocation(props)
+    pid = int(props.get("MainPID") or 0)
+    if not expected or pid <= 0:
+        raise Refused("sampler trial activation has not settled")
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError as error:
+        raise Refused("cannot read the sampler trial process environment") from error
+    if f"INVOCATION_ID={expected}".encode() not in env:
+        raise Refused("sampler process identity changed during verification")
+    return expected if f"{TRIAL_ENV}={record['token']}".encode() in env else None
 
 
 def recovery_unit(record):
@@ -125,13 +167,16 @@ def start(pending, bus, unit, content):
         record["linked"] = True
         save(record)
     if before.get("ActiveState") == current.get("ActiveState") == "inactive":
+        add_marker(record)
         ctl("start", name)
         started = service_state(name)
-        if not matches_file(record) or not started.get("FragmentPath") or not matches_fragment(record, started) \
-                or not invocation(started):
+        if not matches_file(record) or not started.get("FragmentPath") or not matches_fragment(record, started):
             raise Refused(f"cannot identify the sampler invocation started by the trial: {started}")
-        record["invocation"] = invocation(started)
+        record["invocation"] = marked_invocation(record, started)
+        if not record["invocation"]:
+            raise Refused("sampler started without its trial marker")
         save(record)
+        remove_marker(record)
 
 
 def matches_file(record):
@@ -147,8 +192,12 @@ def matches_fragment(record, props):
 
 
 def inactive_owned_unit(record, props):
-    return (not invocation(props) and props.get("ActiveState") == "inactive"
-            and matches_fragment(record, props) and matches_file(record))
+    return stopped(props) and matches_fragment(record, props) and matches_file(record)
+
+
+def stopped(props):
+    return (props.get("ActiveState") in ("inactive", "failed") and not props.get("Job")
+            and props.get("MainPID") in (None, "", "0"))
 
 
 def rollback_unit(record):
@@ -157,39 +206,58 @@ def rollback_unit(record):
     current = service_state(name)
     if not matches_fragment(record, current):
         return
+    if current.get("Job") and not expected:
+        raise Refused("sampler trial activation is still queued")
+    if not expected and not stopped(current):
+        if "marker" not in record:
+            raise Refused("active sampler has no recorded trial identity")
+        expected = marked_invocation(record, current)
+        if expected:
+            record["invocation"] = expected
+            save(record)
     if expected and invocation(current) == expected:
         if not matches_file(record):
             return
         if not runner.stop_invocation(expected):
             raise Refused("could not stop the sampler trial invocation")
         deadline = time.monotonic() + 8
-        while invocation(current := service_state(name)) == expected:
+        while invocation(current := service_state(name)) == expected and not stopped(current):
             if time.monotonic() >= deadline:
                 raise Refused("sampler trial invocation is still stopping")
             time.sleep(0.1)
+    if not stopped(current) and (current.get("Job") or not invocation(current)):
+        raise Refused("sampler trial stop has not settled")
     # A replacement invocation, including one started by an installer, owns the unit now.
     if not inactive_owned_unit(record, current):
         return
     if record.get("linked") and current["LoadState"] != "not-found":
         ctl("disable", "--runtime", name)
         current = service_state(name)
+        if not stopped(current) and (current.get("Job") or not invocation(current)):
+            raise Refused("sampler trial stop has not settled")
+        if current.get("UnitFileState") == "linked-runtime" and inactive_owned_unit(record, current):
+            raise Refused("sampler trial runtime link is still present")
     # The staged inode proves the link succeeded even if the probe died before it saved 'created'.
     if record.get("staged") is not None and inactive_owned_unit(record, current):
         Path(record["file"]).unlink()
-        ctl("daemon-reload")
 
 
 def finish(record, *, success):
     started = False
     if matches_file(record):
-        if success and record.get("staged") is not None:
+        if not success:
+            if any(record.get(key) for key in ("staged", "linked", "invocation", "marker")):
+                rollback_unit(record)
+        elif record.get("staged") is not None:
             ctl("enable", record["file"])
             current = service_state(record["name"])
             if current.get("ActiveState") in ("inactive", "failed") and matches_file(record):
                 ctl("start", "--no-block", record["name"])
                 started = True
-        elif not success and (record.get("staged") is not None or record.get("linked") or record.get("invocation")):
-            rollback_unit(record)
+    # Reload even if a prior cleanup unlinked the file before being interrupted.
+    if not success and record.get("staged") is not None and not Path(record["file"]).exists():
+        ctl("daemon-reload")
+    remove_marker(record)
     record_path().unlink(missing_ok=True)
     return started
 

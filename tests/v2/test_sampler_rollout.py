@@ -13,7 +13,7 @@ class SamplerRollout(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "sampler.service"
-        self.patch(os, "environ", {**os.environ, "AGENT_BUS_STATE": tmp.name})
+        self.patch(os, "environ", {**os.environ, "AGENT_BUS_STATE": tmp.name, "XDG_RUNTIME_DIR": tmp.name})
         self.pending = dict(build="new", previous="/builds/old", commit="commit", time=10)
         self.absent = dict(LoadState="not-found", ActiveState="inactive")
         self.active = dict(LoadState="loaded", ActiveState="active", FragmentPath=str(self.path), InvocationID="a" * 32)
@@ -93,6 +93,47 @@ class SamplerRollout(unittest.TestCase):
         self.stop.assert_called_once_with("a" * 32)
         self.ctl.assert_any_call("disable", "--runtime", self.path.name)
         self.assertFalse(self.path.exists())
+
+    def test_exit_after_activation_recovers_invocation_from_process_nonce(self):
+        linked = dict(LoadState="loaded", ActiveState="inactive", FragmentPath=str(self.path))
+        self.patch(rollout, "service_state", side_effect=[self.absent, self.absent, dict(self.active, MainPID="123"),
+                                                         linked, self.absent])
+        self.patch(rollout, "schedule_recovery")
+
+        def process_env(path):
+            self.assertEqual(str(path), "/proc/123/environ")
+            record = core.read_private(rollout.record_path())
+            self.assertNotIn("invocation", record)
+            self.assertEqual(Path(record["marker"]).read_text(), rollout.marker_content(record))
+            return f"INVOCATION_ID={'a' * 32}\0{rollout.TRIAL_ENV}={record['token']}\0".encode()
+
+        def crash_on_start(*args):
+            if args == ("start", self.path.name):
+                raise SystemExit(71)
+
+        self.ctl.side_effect = crash_on_start
+        with self.assertRaises(SystemExit):
+            rollout.start(self.pending, "/new/bin/bus", self.path, "candidate")
+        record = core.read_private(rollout.record_path())
+        with patch.object(Path, "read_bytes", autospec=True, side_effect=process_env):
+            rollout.rollback(self.pending)
+        self.stop.assert_called_once_with("a" * 32)
+        self.assertFalse(Path(record["marker"]).exists())
+        self.assertFalse(self.path.exists())
+        self.assertFalse(rollout.record_path().exists())
+
+    def test_rollback_retains_record_until_stop_is_verified(self):
+        record = self.own_file()
+        del record["invocation"]
+        rollout.add_marker(record)
+        self.patch(rollout, "service_state", return_value=dict(self.active, MainPID="123"))
+        self.patch(Path, "read_bytes", return_value=f"INVOCATION_ID={'a' * 32}\0{rollout.TRIAL_ENV}=token\0".encode())
+        self.stop.return_value = False
+        with self.assertRaisesRegex(core.Refused, "could not stop"):
+            rollout.rollback(self.pending)
+        self.assertEqual(core.read_private(rollout.record_path())["invocation"], "a" * 32)
+        self.assertTrue(Path(record["marker"]).exists())
+        self.assertTrue(self.path.exists())
 
     def test_adopt_recovers_confirmation_after_reboot(self):
         self.own_file()

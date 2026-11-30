@@ -40,6 +40,21 @@ def set_driver(path, gpus):
     tmp.replace(path)
 
 
+def crash_probe(build, runs):
+    sys.path.insert(0, str(build / "lib"))
+    from agentbus import cli, sampler_rollout
+
+    real_save = sampler_rollout.save
+
+    def save(record):
+        if record.get("invocation"):
+            os._exit(71)
+        real_save(record)
+
+    with patch.object(sampler_rollout, "save", side_effect=save):
+        cli.main(["_upgrade-probe", *runs])
+
+
 def transaction(previous, *, fail, interrupt_cleanup):
     sys.path.insert(0, str(previous / "lib"))
     from agentbus import auto_upgrade, cli, core, runner
@@ -66,6 +81,16 @@ def transaction(previous, *, fail, interrupt_cleanup):
     real_probe = auto_upgrade.probe
 
     def probe(build, runs):
+        if fail == "activation":
+            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(previous),
+                                     "--crash-probe", build, *runs], timeout=30)
+            assert result.returncode == 71, result
+            trial = core.read_private(Path(core.STATE(), "sampler-trial.json"))
+            assert trial and trial.get("marker") and not trial.get("invocation"), trial
+            snapshot = Path(os.environ["AGENT_BUS_SAMPLE_DIR"], "gpus.json")
+            pid = int(runner.unit_props(trial["name"], "MainPID")["MainPID"])
+            wait_for(lambda: (core.read_private(snapshot) or {}).get("pid") == pid, "interrupted trial writer")
+            raise core.Refused("probe exited after sampler activation")
         version = real_probe(build, runs)
         if interrupt_cleanup and selected:
             trial = core.read_private(Path(core.STATE(), "sampler-trial.json"))
@@ -137,19 +162,20 @@ def gate(previous):
                 def fail_trial(when):
                     set_driver(spec, [] if when == "before" else gpus)
                     result = json.loads(command(*args, "--fail", when, env=env))
-                    assert result["rc"] == 1 and "GPU sampler did not publish" in result["result"], result
+                    reason = "probe exited after sampler activation" if when == "activation" else "GPU sampler did not publish"
+                    assert result["rc"] == 1 and reason in result["result"], result
                     assert result["candidate_selected"] == (when == "after"), result
                     assert runner.installed_build() == old
                     assert runner.unit_props(info["main_unit"], *fields) == before
                     wait_for(lambda: not sampler_rollout.record_path().exists(), "sampler trial cleanup")
                     return result["result"]
 
-                def stopped_writer():
+                def stopped_writer(*, failed=True):
                     props = runner.unit_props(unit, "ActiveState", "MainPID")
                     assert props.get("ActiveState") == "inactive" and props.get("MainPID") == "0", props
                     assert not enabled()
                     last = sampler.read(float("inf"))
-                    assert last and last["failed"] and last["start_ticks"] is not None, last
+                    assert last and bool(last.get("failed")) == failed and last["start_ticks"] is not None, last
                     ident = dict(pid=last["pid"], ticks=last["start_ticks"], boot_id=last["boot_id"])
                     assert core.identity_state(ident) == "gone", ident
                     fd = sampler._lock()
@@ -162,10 +188,20 @@ def gate(previous):
                     assert runner.unit_props(unit, "LoadState")["LoadState"] == "not-found"
                     assert not unit_file.exists()
 
+                fail_trial("activation")
+                stopped_writer(failed=False)
+                assert runner.unit_props(unit, "LoadState", "DropInPaths") == {"LoadState": "not-found", "DropInPaths": ""}
+                assert not unit_file.exists()
+
                 set_driver(spec, gpus)
                 cli.install_sampler_service(str(ROOT / "bin" / "bus"))
-                live = wait_for(lambda: sampler.read() if (sampler.read() or {}).get("gpus") else None,
-                                "pre-existing sampler")
+
+                def live_snapshot():
+                    snapshot = sampler.read()
+                    pid = runner.unit_props(unit, "MainPID").get("MainPID")
+                    return snapshot if snapshot and snapshot.get("gpus") and str(snapshot["pid"]) == pid else None
+
+                live = wait_for(live_snapshot, "pre-existing sampler")
                 original = unit_file.read_bytes()
                 assert enabled()
                 fail_trial("after")
@@ -209,7 +245,7 @@ def gate(previous):
                 release = json.loads(command(*bus, "release", rid, "--wait", "40", "--json", env=env))
                 assert release["released"], release
                 print(json.dumps(dict(upgrade=upgraded["result"], rollback=failure, watchdog=True,
-                                      absent_cleanup=["before", "after"], active_preserved=True, disabled_preserved=True,
+                                      absent_cleanup=["before", "after", "activation"], active_preserved=True, disabled_preserved=True,
                                       startup_recovered=True,
                                       age_s=round(age, 3), gpu_count=2, release=release["released"])), flush=True)
             finally:
@@ -225,10 +261,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("previous", type=Path, help="source tree for the v2.0.13 baseline")
     parser.add_argument("--transaction", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--fail", choices=("before", "after"), help=argparse.SUPPRESS)
+    parser.add_argument("--fail", choices=("before", "after", "activation"), help=argparse.SUPPRESS)
+    parser.add_argument("--crash-probe", nargs="+", help=argparse.SUPPRESS)
     parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.transaction:
+    if args.crash_probe:
+        crash_probe(Path(args.crash_probe[0]), args.crash_probe[1:])
+    elif args.transaction:
         transaction(args.previous.resolve(), fail=args.fail, interrupt_cleanup=args.interrupt_cleanup)
     else:
         gate(args.previous.resolve())

@@ -143,8 +143,12 @@ class PartialHold(BusTest):
         self.assertEqual(json.loads(self.entry_file(d["id"]).read_text())["gpus"], [0])
         ev = [n for n in st["notices"] if n["event"] == "needs-reconcile"][-1]
         self.assertEqual((ev["pids"], ev["gpus_held"], ev["gpus_released"]), ([stray.pid], [0], [1]))
-        replies = [json.loads(p.read_text()) for p in (self.root / "inbox" / m["reply_to"]).glob("*.json")]
-        self.assertTrue(any("GPUs 1 free of this job" in r.get("note", "") for r in replies), replies)
+
+        def partial_release_reply():
+            replies = (json.loads(p.read_text()) for p in (self.root / "inbox" / m["reply_to"]).glob("*.json"))
+            return any("GPUs 1 free of this job" in r.get("note", "") for r in replies)
+
+        wait_for(partial_release_reply, 10, what="partial release reply")
         # an exclusive booking's handoff on GPU 1 no longer waits on this run
         with core.Board(str(self.root)) as b:
             entries = bk.entries_with_occupancy(b)
