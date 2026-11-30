@@ -34,6 +34,7 @@ const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.mem_mb > IN_USE_MB
 // A GPU that reads as in use is never Free, whether or not anyone is listed on it.
 function gpuStatus(gpu, entries) {
   if (!gpu.available) return ["unknown", "Unavailable"];
+  if (gpu.unattributed) return ["unattributed", "In use, owner unknown"];
   if (!inUse(gpu)) return entries.length ? ["claimed", "Claimed"] : ["free", "Free"];
   const users = Object.keys(gpu.users).filter(user => user !== UNKNOWN);
   if (!users.length) return ["unattributed", "In use, owner unknown"];
@@ -218,7 +219,8 @@ function render(data) {
   const entries = gpu => data.entries.filter(entry => entry.gpus.includes(gpu));
   const free = data.gpus.filter(g => gpuStatus(g, entries(g.gpu))[0] === "free").length;
   const upcoming = data.bookings.filter(b => b.start > data.t).length;
-  el("gpu-count").textContent = `${data.gpus.length} GPUs`;
+  const source = data.gpus.find(gpu => gpu.source)?.source;
+  el("gpu-count").textContent = `${data.gpus.length} GPUs${source ? ` · ${source}` : ""}`;
   el("summary").innerHTML = `<span class="chip free"><b>${free}</b> of ${data.gpus.length} free</span>
     <span class="chip"><b>${upcoming}</b> booking${upcoming === 1 ? "" : "s"} ahead</span>${warnings(data, entries)}`;
   el("tiles").innerHTML = data.gpus.map(g => tile(g, entries(g.gpu), slots, data.t)).join("");

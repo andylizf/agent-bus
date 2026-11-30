@@ -34,21 +34,32 @@ class EscapeIdentity(BusTest):
                      units={"slice": unit, "main": main, "cgroup_path": None})
         core.write_private(runner.state_path(other), state)
         pin_file = os.path.join(runner.ctl_dir(other), "main-cgroup.json")
+        targets = {0: dict(state="ok", procs=[dict(pid=42, uid=core.UID, start_ticks=17)],
+                           other=[], unattributed_mb=0)}
         with mock.patch.object(runner, "CG_ROOT", str(self.tmp)), \
                 mock.patch.object(core, "boot_id", return_value="boot"), \
+                mock.patch.object(runner.sampler, "process_uid", return_value=core.UID), \
                 mock.patch.object(core, "proc_cgroup", return_value=path + "/" + main) as process:
             attribute = runner.other_runs_attribution("releasing")
             self.assertIsNone(attribute(42))
+            self.assertEqual(runner.gpu_release_check("releasing", [0], targets=targets)[:2], (False, [42]))
             pin = dict(run=state["run"], path=process.return_value, boot="boot",
                        identity=[group.stat().st_dev, group.stat().st_ino])
             core.write_private(pin_file, pin)
             self.assertEqual(attribute(42), other)
-            core.write_private(pin_file, dict(pin, run="different-generation"))
-            self.assertIsNone(attribute(42))
+            clear, mine, others, err = runner.gpu_release_check("releasing", [0], targets=targets)
+            self.assertEqual((clear, mine, err), (True, [], None))
+            self.assertEqual(others, [f"42:{core.USER} ({other})"])
+            for invalid in (dict(pin, run="different-generation"), dict(pin, boot="previous-boot"),
+                            dict(pin, identity=[group.stat().st_dev + 1, group.stat().st_ino])):
+                core.write_private(pin_file, invalid)
+                self.assertIsNone(attribute(42))
+                self.assertEqual(runner.gpu_release_check("releasing", [0], targets=targets)[:2], (False, [42]))
             core.write_private(pin_file, pin)
             group.parent.rename(group.parent.with_name("original.slice"))
             group.mkdir(parents=True)
             self.assertIsNone(attribute(42))
+            self.assertEqual(runner.gpu_release_check("releasing", [0], targets=targets)[:2], (False, [42]))
             state["units"]["cgroup_path"] = path
             core.write_private(runner.state_path(other), state)
             self.assertIsNone(runner.other_runs_attribution("releasing")(42))

@@ -129,6 +129,13 @@ test("reconciliation holds outlive the estimated end", () => {
   assert.match(occupied.calendar, /bob · Run attribution unresolved/);
   assert.match(occupied.summary, /<b>1<\/b> of 4 free/);
 
+  Object.assign(data.gpus[1], { source: "nvidia-smi", unattributed: true, mem_mb: 83000 });
+  const unattributed = render(data).tiles[1];
+  assert.match(unattributed, /aria-label="GPU 1, In use, owner unknown"/);
+  assert.match(unattributed, /Held for reconciliation/);
+  assert.match(unattributed, /<span class="flag">Run attribution unresolved<\/span>/);
+  data.gpus[1].unattributed = false;
+
   data.entries.push({ ...hold, state: "running" });
   const active = render(data).tiles[1];
   assert.match(active, /aria-label="GPU 1, In use"/);

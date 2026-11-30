@@ -1,0 +1,287 @@
+"""Node-local GPU telemetry shared by the supervisors and page readers."""
+
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import core
+
+MARGIN_MB = 2048
+DISPLAY_MAX_AGE_S = 30
+GPU_QUERY = ("--query-gpu=index,uuid,pci.bus_id,memory.used,memory.total,"
+             "utilization.gpu,name,mig.mode.current")
+APPS_QUERY = "--query-compute-apps=gpu_uuid,pid,used_gpu_memory"
+
+
+def private_dir(path, *, create=False):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != core.UID or info.st_mode & 0o077:
+        raise OSError(f"sampler directory must be private and owned by this user: {path}")
+    return path
+
+
+def local_dir():
+    # SSH readers and services share /run/user even when ssh does not export XDG_RUNTIME_DIR.
+    return Path(os.environ.get("AGENT_BUS_SAMPLE_DIR") or f"/tmp/agent-bus-{core.UID}")
+
+
+def snapshot_dir(*, create=False):
+    if os.environ.get("AGENT_BUS_SAMPLE_DIR"):
+        return private_dir(local_dir(), create=create)
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{core.UID}")
+    if runtime.exists():
+        return private_dir(private_dir(runtime) / "agent-bus", create=create)
+    return private_dir(local_dir(), create=create)
+
+
+def read(max_age=DISPLAY_MAX_AGE_S):
+    """The newest current-boot sample, if complete on disk and within the age limit."""
+    try:
+        path = snapshot_dir() / "gpus.json"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != core.UID or info.st_mode & 0o077:
+                return None
+            sample = json.load(stream)
+        if (sample["boot_id"] == core.boot_id() and
+                0 <= sample["started_mono"] <= sample["ended_mono"] <= time.monotonic() <=
+                sample["ended_mono"] + max_age and isinstance(sample["gpus"], list)):
+            return sample
+    except (OSError, TypeError, ValueError, KeyError):
+        pass
+    return None
+
+
+def _smi(*args):
+    return subprocess.run([core.NVSMI(), *args], capture_output=True, text=True, timeout=8, check=True).stdout
+
+
+def _csv(query):
+    return [[cell.strip() for cell in line.split(",")] for line in
+            _smi(query, "--format=csv,noheader,nounits").splitlines()
+            if line.strip() and not line.startswith("No running")]
+
+
+def _number(value):
+    return int(value) if value.isdigit() else None
+
+
+def _bus_id(bus):
+    domain, address = bus.split(":", 1)
+    return f"{int(domain, 16):08X}:{address.upper()}"
+
+
+def _minors():
+    minors = {}
+    for path in Path("/proc/driver/nvidia/gpus").glob("*/information"):
+        try:
+            for line in path.read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "Device Minor":
+                    minors[_bus_id(path.parent.name)] = _number(value.strip())
+                    break
+        except (OSError, ValueError):
+            continue
+    return minors
+
+
+def capture(seq):
+    started = time.monotonic()
+    boot = core.boot_id()
+    gpus, by_bus, indices = {}, {}, set()
+    for index, uuid, bus, used, total, util, model, mig in _csv(GPU_QUERY):
+        index, bus = int(index), _bus_id(bus)
+        if not uuid.startswith("GPU-") or uuid in gpus or index in indices or bus in by_bus:
+            raise ValueError("ambiguous GPU listing")
+        indices.add(index)
+        by_bus[bus] = uuid
+        gpus[uuid] = dict(uuid=uuid, index=index, bus=bus, minor=None, mem_used=_number(used),
+                         mem_total=_number(total), util=_number(util), model=model, mig=mig)
+    if not gpus:
+        raise ValueError("empty GPU listing")
+    apps = {uuid: {} for uuid in gpus}
+
+    def record(uuid, pid, kind, mem):
+        if int(pid) <= 0 or uuid not in apps:
+            raise ValueError("process returned for an unlisted GPU or with an invalid PID")
+        pid = int(pid)
+        ticks = core.proc_ticks(pid)
+        uid = core.proc_uid(pid) if ticks is not None else None
+        if ticks is not None and core.proc_ticks(pid) != ticks:
+            ticks, uid = None, None
+        previous = apps[uuid].get(pid)
+        if previous:
+            kind = previous["type"] if previous["type"] == kind else "C+G"
+            mem = max(previous["mem"] or 0, mem or 0) if None not in (previous["mem"], mem) else None
+            if (ticks, uid) != (previous["start_ticks"], previous["uid"]):
+                ticks, uid = None, None
+        apps[uuid][pid] = dict(pid=pid, start_ticks=ticks, uid=uid, type=kind, mem=mem)
+
+    for uuid, pid, mem in _csv(APPS_QUERY):
+        record(uuid, pid, "C", _number(mem))
+    report = _smi("-q", "-d", "PIDS")
+    covered = {_bus_id(bus) for bus in core.gpu_report_buses(report)}
+    for bus, pid, mem in core.graphics_apps(report):
+        record(by_bus.get(_bus_id(bus)), pid, "G", mem)
+    minors = _minors()
+    for uuid, gpu in gpus.items():
+        procs = list(apps[uuid].values())
+        used = gpu["mem_used"]
+        gpu.update(procs=procs, other=[], minor=minors.get(gpu["bus"]),
+                   state="ok" if (gpu.pop("mig") == "Disabled" and
+                   gpu["bus"] in covered and used is not None) else "unknown",
+                   unattributed_mb=max(0, used - sum(p["mem"] or 0 for p in procs)) if used is not None else None)
+    return dict(seq=seq, boot_id=boot, started_mono=started, ended_mono=time.monotonic(),
+                source="nvidia-smi", pid=os.getpid(), start_ticks=core.proc_ticks(os.getpid()),
+                gpus=sorted(gpus.values(), key=lambda g: g["index"]))
+
+
+def _lock():
+    path = private_dir(local_dir(), create=True) / "sampler.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def run(lock_fd=None):
+    fd = _lock() if lock_fd is None else lock_fd
+    if fd is None:
+        return
+    try:
+        period = core.env_num("AGENT_BUS_SAMPLE_S", 10.0)
+        if not period > 0:
+            raise core.Refused("sampler cadence must be positive")
+        snapshot_dir(create=True)
+        previous = read(float("inf"))
+        seq = previous["seq"] if previous else 0
+        delay = period
+        while True:
+            started = time.monotonic()
+            try:
+                try:
+                    sample = capture(seq + 1)
+                    delay = period
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    detail = (getattr(e, "stderr", None) or getattr(e, "stdout", None) or str(e)).strip()
+                    print(f"bus sampler: {detail}", file=sys.stderr, flush=True)
+                    delay = min(6 * period, delay * 2)
+                    sample = dict(seq=seq + 1, boot_id=core.boot_id(), started_mono=started,
+                                  ended_mono=time.monotonic(), source="nvidia-smi", pid=os.getpid(),
+                                  start_ticks=core.proc_ticks(os.getpid()), gpus=[], failed=True)
+                core.write_private(str(snapshot_dir(create=True) / "gpus.json"), sample)
+                seq += 1
+            except OSError as e:
+                print(f"bus sampler: {e}", file=sys.stderr, flush=True)
+                delay = min(6 * period, delay * 2)
+            time.sleep(max(0, started + delay - time.monotonic()))
+    finally:
+        os.close(fd)
+
+
+def start_fallback(bus):
+    """Start the same singleton across fallback supervisors. The child inherits the locked descriptor."""
+    fd = _lock()
+    if fd is None:
+        return
+    try:
+        log = os.open(private_dir(local_dir()) / "sampler.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                      os.O_NOFOLLOW, 0o600)
+        try:
+            subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--lock-fd", str(fd)],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
+        finally:
+            os.close(log)
+    finally:
+        os.close(fd)
+
+
+def index(sample):
+    return {gpu["index"]: gpu for gpu in sample["gpus"]} if sample else {}
+
+
+def unattributed(gpu):
+    return gpu["other"] or (gpu["unattributed_mb"] or 0) > MARGIN_MB
+
+
+def process_uid(proc):
+    """Attribute a sampled PID only while its sampled process identity still exists."""
+    pid, ticks, uid = proc["pid"], proc["start_ticks"], proc["uid"]
+    if (ticks is not None and uid is not None and core.proc_ticks(pid) == ticks and core.proc_uid(pid) == uid
+            and core.proc_ticks(pid) == ticks):
+        return uid
+    return None
+
+
+def diagnostics(indices, sample):
+    """Readable device FDs and MPS servers for a held release. These are private observations."""
+    targets = [g for i, g in index(sample).items() if i in indices]
+    devices = {f"/dev/nvidia{gpu['minor']}" for gpu in targets if gpu["minor"] is not None}
+    buses = {gpu["bus"] for gpu in targets}
+    for device in Path("/sys/class/drm").glob("renderD*"):
+        try:
+            if _bus_id((device / "device").resolve(strict=True).name) in buses:
+                devices.add(f"/dev/dri/{device.name}")
+        except (OSError, ValueError):
+            continue
+    fds, mps = {}, []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if Path(os.readlink(proc / "exe")).name == "nvidia-cuda-mps-server":
+                mps.append(int(proc.name))
+        except OSError:
+            pass
+        if not devices:
+            continue
+        for fd in (proc / "fd").glob("*"):
+            try:
+                device = os.readlink(fd)
+            except OSError:
+                continue
+            if device in devices:
+                fds.setdefault(device, set()).add(int(proc.name))
+    return dict(device_fds={device: sorted(pids) for device, pids in fds.items()}, mps_servers=sorted(mps))
+
+
+def begin_check(state):
+    state.update(check_started_mono=time.monotonic(), check_boot_id=core.boot_id())
+    state.pop("check_gpu_uuids", None)
+
+
+def qualifying(state, sample=None):
+    sample = read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) if sample is None else sample
+    if not sample or sample.get("failed"):
+        return {}, "GPU sample unavailable (missing, failed or stale)"
+    if sample["boot_id"] != state.get("check_boot_id") or sample["boot_id"] != core.boot_id():
+        return {}, "GPU sample is from a different boot"
+    if sample["started_mono"] <= state["check_started_mono"]:
+        return {}, "waiting for a GPU sample started after the check"
+    age = time.monotonic() - sample["ended_mono"]
+    if not 0 <= age <= core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0):
+        return {}, "GPU sample is stale"
+    by_index = index(sample)
+    missing = [i for i in state["gpus"] if i not in by_index]
+    if missing:
+        return {}, f"GPUs {core.gpu_text(missing)} not identified in the sample"
+    targets = {i: by_index[i] for i in state["gpus"]}
+    uuids = {str(i): g["uuid"] for i, g in targets.items()}
+    if state.setdefault("check_gpu_uuids", uuids) != uuids:
+        return {}, "GPU UUIDs changed during the check"
+    unknown = [i for i, g in targets.items() if g["state"] != "ok"]
+    if unknown:
+        return {}, f"GPU sample state unknown for GPUs {core.gpu_text(unknown)}"
+    return targets, None

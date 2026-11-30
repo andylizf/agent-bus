@@ -133,15 +133,15 @@ class Handoff(BusTest):
 
     def test_stale_heartbeat_entry_still_blocks_the_handoff(self):
         e = dict(id="bob-1-x", user="bob", gpus=[4], state="running", occupancy="unknown")
-        waits = runner.handoff_waits(None, [e], self.s())
+        waits = self.handoff_waits([e], self.s())
         self.assertTrue(any("bob-1-x" in w and "occupancy unknown" in w for w in waits), waits)
 
     def test_unidentified_gpu_blocks_the_handoff(self):
         self.set_gpus(n=4)       # nvidia-smi lists GPUs 0-3 only
-        waits = runner.handoff_waits(None, [], self.s((2, 5)))
+        waits = self.handoff_waits([], self.s((2, 5)))
         self.assertTrue(any("not identified" in w for w in waits), waits)
         self.set_gpus()
-        self.assertEqual(runner.handoff_waits(None, [], self.s((2, 5))), [])
+        self.assertEqual(self.handoff_waits([], self.s((2, 5))), [])
 
 
 @need_systemd

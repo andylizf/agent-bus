@@ -2,6 +2,7 @@
 hot update (design 3.3-3.8, 4.1-4.3). Needs a systemd user manager with cgroup delegation (the Rocky 9 container in
 tests/container, or the GPU host); every unit is named with a test prefix and removed after."""
 import json, os, secrets, shutil, signal, subprocess, sys, time, unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import BUS, PY, REPO, SCALE, BusTest, need_systemd, wait_for
@@ -208,6 +209,8 @@ class Runs(BusTest):
         self.set_gpus(apps=[(1, pid)])
         self.assertTrue(runner.in_cgroup_fn(self.state(d["id"])["units"]["cgroup_path"], os.getuid())(pid))
         self.bus("release", d["id"], check=True)
+        wait_for(lambda: not alive(pid), 20, what="the job process to exit")
+        self.set_gpus()
         self.wait_state(d["id"], "ended", 30)   # the process dies with the slice; then the GPU check passes
         self.assertFalse(alive(pid))
 
@@ -509,6 +512,9 @@ printf '%s\\n' "$event" >> "{events}"
                            text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         ud = os.path.expanduser("~/.config/systemd/user")
+        self.addCleanup(lambda: Path(ud, f"{self.prefix}-sampler.service").unlink(missing_ok=True))
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "disable", "--now", f"{self.prefix}-sampler.service"],
+                        capture_output=True)
         self.addCleanup(lambda: [os.unlink(os.path.join(ud, f"{name}.{x}")) for x in ("timer", "service")
                                  if os.path.exists(os.path.join(ud, f"{name}.{x}"))])
         self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"{name}.timer"], capture_output=True)

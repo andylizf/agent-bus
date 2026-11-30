@@ -3,7 +3,7 @@ import argparse, hashlib, json, os, pwd, secrets, shlex, shutil, subprocess, sys
 from contextlib import contextmanager
 
 from . import bookings as bk
-from . import auto_upgrade, core, move, runner
+from . import auto_upgrade, core, move, runner, sampler
 from .core import Refused, now
 
 USAGE = """bus: coordinate a shared GPU host through a board directory (agent-bus v2)
@@ -12,7 +12,7 @@ USAGE = """bus: coordinate a shared GPU host through a board directory (agent-bu
   reading:   ls, cal, watch
   bookings:  book, unbook, object
   messages:  send, reply, mailbox
-  install:   doctor, upgrade, auto-upgrade, adopt --all, stop-hook, page
+  install:   doctor, upgrade, auto-upgrade, adopt --all, stop-hook, page, sampler
 """
 
 
@@ -400,8 +400,10 @@ def cmd_doctor(a):
     else:
         check("slice test", False, "skipped: no user manager")
     conf = core.load_conf()
+    ngpus = 0
     try:
         with core.Board.from_conf(conf) as b:
+            ngpus = b.ngpus
             check("board pin", b.ok and b.pin is not None and not b.pending, f"{b.path} inode {b.ino} fsid {b.fsid}"
                   + (" (move in progress)" if b.pending else
                      "" if b.ok else f" (pinned {conf.get('inode')} {conf.get('fsid')})"))
@@ -422,6 +424,11 @@ def cmd_doctor(a):
     check("adopt timer", o.strip() == "enabled", o.strip() or "not installed")
     running = runner.build_version()
     check("build", os.path.exists(core.BIN()), f"{core.BIN()} -> {runner.installed_build()}; this {running}")
+    sample = sampler.read()
+    targets = sampler.index(sample)
+    check("GPU sampler", bool(targets) and all(targets.get(g, {}).get("state") == "ok" for g in range(ngpus)),
+          f"{sample['source']}, seq {sample['seq']}, age {time.monotonic() - sample['ended_mono']:.1f}s"
+          if sample else "no current snapshot")
     upgrade = auto_upgrade.doctor(um, lin == "yes")
     if a.json:
         out(dict(ok=all(c["ok"] for c in checks), checks=checks, build_version=running, auto_upgrade=upgrade))
@@ -782,6 +789,10 @@ def parser():
     s.add_argument("--port", type=int, default=8300)
     s.add_argument("--host", default="127.0.0.1")
     s.set_defaults(f=cmd_page)
+    s = p("sampler", cmd_sampler, "sample the node's GPUs for this user")
+    group = s.add_mutually_exclusive_group()
+    group.add_argument("--install-service", action="store_true", help="install and start the host-pinned user service")
+    group.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     return ap
 
 
@@ -790,6 +801,34 @@ def cmd_page(a):
     srv, _ = page.serve(a.port, a.host)
     print(f"serving the read-only board page on http://{a.host}:{a.port}/", flush=True)
     srv.serve_forever()
+
+
+def cmd_sampler(a):
+    if not a.install_service:
+        return sampler.run(a.lock_fd)
+    fqdn = os.uname().nodename
+    if core.load_conf().get("host") != core.HOST or not core.HOST_NAME.fullmatch(fqdn):
+        raise Refused("install the sampler on the pinned board host")
+    bus = os.path.join(copy_build(runner.build_root()), "bin", "bus")
+    if not runner.user_manager_ok():
+        return sampler.start_fallback(bus)
+    path = os.path.join(core.env_path("XDG_CONFIG_HOME", "~/.config"), "systemd", "user")
+    os.makedirs(path, exist_ok=True)
+    # systemd parses JSON-style quoted strings and expands percent specifiers.
+    def quote(value):
+        return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
+    settings = ("AGENT_BUS_SAMPLE_S", "AGENT_BUS_SAMPLE_DIR", "AGENT_BUS_NVIDIA_SMI")
+    env = "".join(f"Environment={quote(k + '=' + os.environ[k])}\n" for k in settings if k in os.environ)
+    prefix = core.PREFIX()
+    name = "agent-bus-sampler.service" if prefix == "agentbus" else f"{core.component(prefix)}-sampler.service"
+    with open(os.path.join(path, name), "w") as stream:
+        stream.write(f"[Unit]\nDescription=agent-bus shared GPU sampler\nConditionHost={fqdn}\n"
+                     f"\n[Service]\nExecStart=:{quote(sys.executable)} -IB {quote(bus)} sampler\n"
+                     f"{env}Restart=on-failure\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n")
+    for action in (("daemon-reload",), ("enable", "--now", name)):
+        rc, stdout, stderr = runner.sysctl(*action)
+        if rc:
+            raise Refused(f"sampler service: {stderr.strip() or stdout.strip()}")
 
 
 def main(argv=None):
@@ -811,7 +850,7 @@ def main(argv=None):
             print("bus: give the command after --", file=sys.stderr)
             return 2
     explicit_opt_out = a.cmd == "auto-upgrade" and a.action == "off"
-    if a.cmd not in ("_install", "_upgrade-probe"):
+    if a.cmd not in ("_install", "_upgrade-probe", "sampler"):
         timer = not explicit_opt_out and a.cmd not in ("_auto-upgrade-setup", "_auto-upgrade-recover")
         try:
             auto_upgrade.bootstrap(timer=timer)

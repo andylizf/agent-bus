@@ -1,7 +1,6 @@
 """The read-only page (design 3.11): GET only, bounded threads, a 15 s connection deadline, the last good page kept."""
 import http.client, json, os, pwd, re, socket, threading, time, unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from helpers import BusTest
@@ -173,6 +172,14 @@ class Page(unittest.TestCase):
         self.assertIn("alice · Run attribution unresolved", body)
         self.assertIn('<b>0</b> of 4 free', body)
 
+        data["gpus"][1].update(source="nvidia-smi", unattributed=True, mem_mb=26000)
+        t = tiles(page.render(data))[1]
+        self.assertIn('aria-label="GPU 1, In use, owner unknown"', t)
+        self.assertIn("Held for reconciliation", t)
+        self.assertIn('<span class="flag">Run attribution unresolved</span>', t)
+        self.assertTrue(page.public_feed(data)["gpus"][1]["unattributed"])
+        data["gpus"][1]["unattributed"] = False
+
         data["entries"].append(dict(hold, state="running"))
         t = tiles(page.render(data))[1]
         self.assertIn('aria-label="GPU 1, In use"', t)
@@ -261,15 +268,19 @@ class ProcessOwners(unittest.TestCase):
             self.assertEqual(page.lab_user(name), "Unknown user")
 
     def gpu_view(self, gpus, compute, report=""):
-        rows = {"--query-gpu=index,uuid,pci.bus_id,memory.used,memory.total,utilization.gpu,name": gpus,
-                "--query-compute-apps=gpu_uuid,pid,used_gpu_memory": compute}
+        from agentbus import sampler
+        rows = {sampler.GPU_QUERY: [row + ["Disabled"] for row in gpus],
+                sampler.APPS_QUERY: compute}
+        report = report or "\n".join("GPU " + row[2] for row in gpus)
         fake = pwd.struct_passwd(("abc1234", "x", 60001, 60001, "", "/home/abc1234", "/bin/bash"))
-        with patch.object(page, "smi", side_effect=rows.get), \
-             patch.object(page.subprocess, "run", return_value=SimpleNamespace(stdout=report)), \
+        with patch.object(sampler, "_csv", side_effect=rows.get), \
+             patch.object(sampler, "_smi", return_value=report), \
+             patch.object(page.core, "proc_ticks", return_value=4), \
              patch.object(page.core, "proc_uid", return_value=60001), \
              patch.object(page.core, "owner_name", return_value="abc1234"), \
              patch.object(page.pwd, "getpwnam", return_value=fake):
-            return page.gpu_view()[1]
+            with patch.object(sampler, "read", return_value=sampler.capture(1)):
+                return page.gpu_view()[1]
 
     def test_gpu_view_names_a_process_owner_outside_the_board_group(self):
         gpus = self.gpu_view([["7", "GPU-7", "00000000:F0:00.0", "109922", "275040", "100", "NVIDIA B300"]],
@@ -284,8 +295,7 @@ class ProcessOwners(unittest.TestCase):
         self.assertEqual(gpus[0]["users"], {"abc1234": 2876 + 2508})
         self.assertEqual(gpus[1]["users"], {"abc1234": 79000})  # the C and C+G entries come from the compute query
         body = page.render(dict(sample(), gpus=[dict(gpus[0], total_mb=275040)], entries=[], bookings=[]))
-        self.assertIn('aria-label="GPU 0, Not on board"', body)
-        self.assertNotIn("owner unknown", body)
+        self.assertIn('aria-label="GPU 0, In use, owner unknown"', body)
 
     def test_pids_report_parser_keeps_graphics_only_entries(self):
         self.assertEqual(core.graphics_apps(PIDS_REPORT),
@@ -346,6 +356,7 @@ class Collect(BusTest):
         spec = json.loads(self.gpus_file.read_text())
         spec["apps"][0]["mem"] = 16384
         self.gpus_file.write_text(json.dumps(spec))
+        self.wait_sample(time.monotonic())
         data = page.collect(core.load_conf())
         self.assertEqual(list(data["gpus"][1]["users"].values()), [16384])
         self.assertEqual(data["usage"][1], [(now - 180, 25), (now - 60, 75)])
@@ -357,6 +368,7 @@ class Collect(BusTest):
         spec = json.loads(self.gpus_file.read_text())
         spec["apps"][0].update(mem=2876, type="G")
         self.gpus_file.write_text(json.dumps(spec))
+        self.wait_sample(time.monotonic())
         data = page.collect(core.load_conf())
         self.assertEqual(list(data["gpus"][2]["users"].values()), [2876])
         self.assertEqual(data["notices"], [])

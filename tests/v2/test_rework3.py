@@ -148,8 +148,8 @@ class PartialHold(BusTest):
         # an exclusive booking's handoff on GPU 1 no longer waits on this run
         with core.Board(str(self.root)) as b:
             entries = bk.entries_with_occupancy(b)
-        self.assertEqual(runner.handoff_waits(None, entries, dict(id="x", gpus=[1])), [])
-        self.assertTrue(runner.handoff_waits(None, entries, dict(id="x", gpus=[0])))
+        self.assertEqual(self.handoff_waits(entries, dict(id="x", gpus=[1])), [])
+        self.assertTrue(self.handoff_waits(entries, dict(id="x", gpus=[0])))
         self.bus("reconcile", d["id"], "--confirm", str(stray.pid), check=True)
         self.wait_state(d["id"], "ended", 20)
 

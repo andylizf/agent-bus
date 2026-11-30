@@ -5,7 +5,6 @@ import os
 import pwd
 import re
 import socket
-import subprocess
 import threading
 import time
 from functools import lru_cache
@@ -14,7 +13,7 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 
 from . import bookings as bk
-from . import core
+from . import core, sampler
 from .board_view import HISTORY, PAST, ROBOTS, clock, render
 
 THREADS = 16
@@ -52,36 +51,21 @@ def lab_user(user):
     return "Unknown user"
 
 
-def smi(query):
-    result = subprocess.run([core.NVSMI(), query, "--format=csv,noheader,nounits"],
-                            capture_output=True, text=True, timeout=8, check=True)
-    return [[cell.strip() for cell in line.split(",")] for line in result.stdout.splitlines()
-            if line.strip() and not line.startswith("No running")]
-
-
 def gpu_view():
-    models = set()
-    by_uuid, by_bus = {}, {}
-    for idx, uuid, bus, used, total, util, name in smi(
-            "--query-gpu=index,uuid,pci.bus_id,memory.used,memory.total,utilization.gpu,name"):
-        models.add(name.removeprefix("NVIDIA ").split()[0])
-        by_uuid[uuid] = by_bus[bus.upper()] = dict(gpu=int(idx), mem_mb=int(used), total_mb=int(total),
-                                                   util=int(util) if util.isdigit() else None, users={}, available=True)
-    procs = [(by_uuid.get(uuid), pid, mem) for uuid, pid, mem in smi("--query-compute-apps=gpu_uuid,pid,used_gpu_memory")]
-    try:
-        report = subprocess.run([core.NVSMI(), "-q", "-d", "PIDS"], capture_output=True, text=True, timeout=8,
-                                check=True).stdout
-        procs += [(by_bus.get(bus), str(pid), str(mem)) for bus, pid, mem in core.graphics_apps(report)]
-    except (OSError, subprocess.SubprocessError):
-        pass  # without the report a graphics-only GPU still reads as in use, with its owner unknown
-    for gpu, pid, mem in procs:
-        if gpu is not None and pid.isdigit():
-            uid = core.proc_uid(int(pid))
+    sample = sampler.read()
+    models, gpus = set(), []
+    for gpu in (sample or {}).get("gpus", []):
+        models.add((gpu["model"].removeprefix("NVIDIA ").split() or ["GPU"])[0])
+        users = {}
+        for proc in gpu["procs"]:
+            uid = sampler.process_uid(proc)
             user = lab_user(core.owner_name(uid) if uid is not None else None)
-            users = gpu["users"]
-            users[user] = users.get(user, 0) + (int(mem) if mem.isdigit() else 0)
+            users[user] = users.get(user, 0) + (proc["mem"] or 0)
+        gpus.append(dict(gpu=gpu["index"], mem_mb=gpu["mem_used"] or 0, total_mb=gpu["mem_total"] or 0,
+                         util=gpu["util"], users=users, available=gpu["state"] == "ok",
+                         unattributed=bool(sampler.unattributed(gpu)), source=sample["source"]))
     model = models.pop() if len(models) == 1 else "GPU"
-    return model, sorted(by_uuid.values(), key=lambda g: g["gpu"])
+    return model, gpus
 
 
 def usage_history(now):
@@ -162,9 +146,12 @@ def collect(conf, *, history=True):
         data["model"], data["gpus"] = gpu_view()
         if not data["gpus"]:
             raise ValueError("empty GPU listing")
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError):
         data["notices"].append("Live GPU readings unavailable.")
-        data["gpus"] = [dict(gpu=g, available=False, users={}, util=None, mem_mb=0, total_mb=0) for g in range(ngpus)]
+    indexed = {g["gpu"]: g for g in data["gpus"]}
+    for g in range(ngpus):
+        indexed.setdefault(g, dict(gpu=g, available=False, users={}, util=None, mem_mb=0, total_mb=0))
+    data["gpus"] = [indexed[g] for g in sorted(indexed)]
     if history:
         data["usage"] = usage_history(now)
     return data
@@ -183,6 +170,8 @@ def public_feed(data):
             users[name] = users.get(name, 0) + mem
         gpus.append(dict(gpu=gpu["gpu"], mem_mb=gpu["mem_mb"], total_mb=gpu["total_mb"],
                          util=gpu["util"], users=users, available=gpu["available"]))
+        if gpu.get("source"):
+            gpus[-1].update(source=gpu["source"], unattributed=gpu["unattributed"])
     entries = [dict(user=netid(entry["user"]), gpus=entry["gpus"], started=entry["started"], until=entry["until"],
                     state=entry["state"], kind="scheduled" if entry["protected"] else "backfill")
                for entry in data["entries"]]

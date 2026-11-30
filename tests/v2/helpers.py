@@ -98,12 +98,26 @@ class BusTest(unittest.TestCase):
                         AGENT_BUS_TEST_GPUS=str(self.gpus_file), AGENT_BUS_PASS_S=str(self.pass_s),
                         AGENT_BUS_TERM_GRACE_S="3", AGENT_BUS_HOOK_TIMEOUT_S="2", AGENT_BUS_HB_STALE_S="120",
                         AGENT_BUS_LEGACY_BOARD=str(self.tmp / "old"))
+        self.env.update(AGENT_BUS_SAMPLE_DIR=str(self.tmp / "sample"), AGENT_BUS_SAMPLE_S="0.35",
+                        AGENT_BUS_DECISION_MAX_AGE_S="2")
         self.env.pop("CLAUDE_CODE_SESSION_ID", None)
         os.environ.update({k: v for k, v in self.env.items() if k.startswith("AGENT_BUS_")})
         self.addCleanup(self.restore_env)
         r = self.bus("_install", "--src", str(REPO), "--board", str(self.root))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.procs = []
+        self.start_sampler()
+
+    def start_sampler(self):
+        self.sampler_proc = self.bg("sampler")
+        self.wait_sample()
+
+    def wait_sample(self, after=0, timeout=10):
+        from agentbus import sampler
+        def ready():
+            sample = sampler.read()
+            return sample if sample and sample["started_mono"] > after else None
+        return wait_for(ready, timeout, step=0.04, what="a new GPU sample")
 
     def restore_env(self):
         for k in [k for k in os.environ if k.startswith("AGENT_BUS_")]:
@@ -117,11 +131,21 @@ class BusTest(unittest.TestCase):
         """apps are compute processes; graphics are Type G ones, listed only in the -q -d PIDS report. pids_fail
         makes that report fail; pids_missing leaves those GPU indexes out of it."""
         n = self.gpus if n is None else n
-        self.gpus_file.write_text(json.dumps(dict(
+        tmp = self.gpus_file.with_suffix(".new")
+        tmp.write_text(json.dumps(dict(
             fail=fail, pids_fail=pids_fail, pids_missing=list(pids_missing),
             gpus=[dict(index=i, uuid=f"GPU-{i}", util=util) for i in range(n)],
             apps=[dict(uuid=f"GPU-{g}", pid=p) for g, p in apps] +
                  [dict(uuid=f"GPU-{g}", pid=p, type="G") for g, p in graphics])))
+        tmp.replace(self.gpus_file)
+        if hasattr(self, "sampler_proc") and not (fail or pids_fail):
+            self.wait_sample(time.monotonic())
+
+    def handoff_waits(self, entries, state):
+        from agentbus import core, runner, sampler
+        state.setdefault("check_started_mono", 0)
+        state.setdefault("check_boot_id", core.boot_id())
+        return runner.handoff_waits(entries, state, sampler.read() or {})
 
     def entry_point(self):
         """The installed `bus` once setUp has installed it (as members run it), else the checkout's."""

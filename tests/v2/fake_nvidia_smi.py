@@ -14,7 +14,8 @@ if q.startswith("--query-gpu="):
     for g in spec["gpus"]:
         row = {"index": g["index"], "uuid": g["uuid"], "utilization.gpu": g.get("util", 0),
                "memory.used": g.get("mem", 0), "memory.total": 100000, "name": "Fake GPU",
-               "pci.bus_id": f"00000000:{g['index'] + 16:02X}:00.0"}
+               "pci.bus_id": f"00000000:{g['index'] + 16:02X}:00.0",
+               "mig.mode.current": g.get("mig", "Disabled")}
         print(", ".join(str(row[f]) for f in fields))
 elif q.startswith("--query-compute-apps="):
     fields = q.split("=", 1)[1].split(",")

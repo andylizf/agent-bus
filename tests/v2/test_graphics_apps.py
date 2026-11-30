@@ -3,7 +3,7 @@ does not list them, so the view also reads the -q -d PIDS report, and an unreada
 import os, subprocess, time, unittest
 
 from helpers import LINUX, SCALE, BusTest, need_systemd, wait_for
-from agentbus import core, runner
+from agentbus import core, runner, sampler
 
 SLEEP = "sleep 300"
 
@@ -25,15 +25,16 @@ class GpuView(BusTest):
     def test_graphics_process_is_listed_on_its_gpu(self):
         p = self.stray()
         self.set_gpus(apps=[(0, os.getpid())], graphics=[(3, p.pid)])
-        ok, idx, apps, _ = runner.nvidia_view()
-        self.assertTrue(ok)
+        apps = [(g["uuid"], proc["pid"]) for g in sampler.read()["gpus"] for proc in g["procs"]]
         self.assertEqual(sorted(apps), sorted([("GPU-0", os.getpid()), ("GPU-3", p.pid)]))
 
     def test_unreadable_or_incomplete_report_makes_the_view_unknown(self):
         self.set_gpus(pids_fail=True)
-        self.assertFalse(runner.nvidia_view()[0])
+        with self.assertRaises(subprocess.CalledProcessError):
+            sampler.capture(1)
         self.set_gpus(pids_missing=[5])
-        self.assertFalse(runner.nvidia_view()[0])
+        self.assertEqual(sampler.index(sampler.read())[5]["state"], "unknown")
+        self.assertEqual(sampler.index(sampler.read())[4]["state"], "ok")
 
     @unittest.skipUnless(LINUX, "process owners are read from /proc")
     def test_own_graphics_process_keeps_the_gpu_held_and_is_not_signalled(self):
@@ -46,22 +47,22 @@ class GpuView(BusTest):
         self.assertTrue(runner.gpu_release_check(f"{core.USER}-gfx-none", [1])[0])
 
     def test_unreadable_report_never_reads_released(self):
-        self.set_gpus(pids_fail=True)
+        self.set_gpus(pids_missing=[1])
         clear, mine, other, err = runner.gpu_release_check(f"{core.USER}-gfx-none", [1])
         self.assertFalse(clear)
-        self.assertEqual(err, "nvidia-smi failed")
+        self.assertEqual(err, "GPU sample unavailable or incomplete")
 
     def test_another_users_graphics_process_blocks_an_exclusive_handoff(self):
         s = dict(id=f"{core.USER}-x-me", gpus=[4])
         self.set_gpus(graphics=[(4, 1)])            # pid 1 belongs to root
-        waits = runner.handoff_waits(None, [], s)
+        waits = self.handoff_waits([], s)
         self.assertTrue(any(w.startswith("process 1 ") for w in waits), waits)
         if LINUX:
             self.assertIn("process 1 (root)", waits)
-        self.set_gpus(pids_fail=True)
-        self.assertIn("nvidia-smi failed", runner.handoff_waits(None, [], s))
+        self.set_gpus(pids_missing=[4])
+        self.assertIn("GPU sample state unknown for GPUs 4", self.handoff_waits([], s))
         self.set_gpus()
-        self.assertEqual(runner.handoff_waits(None, [], s), [])
+        self.assertEqual(self.handoff_waits([], s), [])
 
 
 @need_systemd

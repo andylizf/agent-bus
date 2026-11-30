@@ -167,6 +167,21 @@ process group waits until `bus reconcile <id>` confirms or the owner stops it. `
 in. Rolling back from a build that does not start uses the previous build's own entry point:
 `~/.local/share/agent-bus/builds/<previous>/bin/bus upgrade --build ~/.local/share/agent-bus/builds/<previous>`.
 
+### Shared GPU sampler
+
+On the board host, start the sampler from the new checkout with `bin/bus sampler --install-service`. It runs
+one driver sweep per user every 10 seconds and writes a private node-local snapshot. Check the sampler in
+`bin/bus doctor` before switching readers. Upgrade the supervisors, restart the private page, and switch the public
+feed collector, in that order. During rollback, return the supervisors, private page, and public feed to the
+previous build with direct GPU queries. Stop `agent-bus-sampler.service` once every reader is on that build.
+
+Without a user manager, the installer starts a detached sampler. A foreground fallback supervisor can also start
+the singleton on the node. The runtime snapshot is normally in `$XDG_RUNTIME_DIR/agent-bus/gpus.json`
+(also reached via `/run/user/$UID` over SSH). Without that directory it lives in the user's private
+`/tmp/agent-bus-$UID` directory. Missing or stale samples keep GPU release and handoff checks waiting.
+Fallback supervisors stay on their launch build until their jobs end. Keep the detached sampler running
+until those supervisors exit and the page and feed are back on direct queries.
+
 ### Automatic upgrades
 
 Every install enables automatic upgrades by default. On the board host, `bus-auto-upgrade.timer` checks the

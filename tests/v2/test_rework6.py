@@ -34,6 +34,9 @@ class FailedScanPublishesAllGpus(BusTest):
         wait_for(lambda: json.loads(self.entry_file(d["id"]).read_text())["gpus"] == [0], 20, what="narrowed again")
         stray.kill()
         stray.wait()
+        wait_for(lambda: self.state(d["id"]).get("gpu_view") == "unknown", 10,
+                 what="the vanished PID still reported by the fake driver keeps the release held")
+        self.set_gpus()
         self.wait_state(d["id"], "ended", 20)
 
 
@@ -105,10 +108,11 @@ class IdentitiesEndToEnd(BusTest):
         p = subprocess.Popen(["sleep", "300"], start_new_session=True)
         self.procs.append(p)
         self.set_gpus(apps=[(0, p.pid)])
-        with mock.patch.object(core, "proc_owner", return_value=(None, "error")):
+        with mock.patch.object(runner.sampler, "process_uid", return_value=None):
             clear, mine, other, err = runner.gpu_release_check("nobody-x", [0], [])
         self.assertFalse(clear)
-        self.assertEqual(mine, [p.pid])
+        self.assertEqual(mine, [])
+        self.assertIn("unknown identity", err)
 
     @unittest.skipUnless(LINUX, "/proc")
     def test_identity_state_is_three_valued(self):

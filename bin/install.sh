@@ -25,6 +25,7 @@ fqdn=$("$py" -IB "$src/bin/bus" _install --src "$src" --board "$board" --board-o
 bin=${AGENT_BUS_BIN:-$HOME/.local/bin/bus}
 host=${fqdn%%.*}
 echo "installed $(readlink "$bin") as $bin; board pinned in ${AGENT_BUS_CONFIG:-$HOME/.config/agent-bus}/board.conf"
+"$py" -IB "$bin" sampler --install-service
 if [ -n "$timer" ]; then
   name=${AGENT_BUS_TIMER:-bus-adopt}
   U=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user

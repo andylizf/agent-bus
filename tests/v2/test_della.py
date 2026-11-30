@@ -5,7 +5,7 @@ ctypes, no framework) counted as the job's and released. The CUDA test refuses a
 import json, os, subprocess, time, unittest
 
 from helpers import BusTest, need_systemd, wait_for
-from agentbus import core, runner
+from agentbus import core, runner, sampler
 
 GPU = os.environ.get("AGENT_BUS_TEST_GPU")
 SIF = os.environ.get("AGENT_BUS_TEST_SIF")
@@ -17,28 +17,32 @@ CUDA = ("python3 -c \"import ctypes,time; c=ctypes.CDLL('libcuda.so.1'); assert 
 @unittest.skipUnless(os.environ.get("AGENT_BUS_TEST_REAL_SMI"), "set AGENT_BUS_TEST_REAL_SMI=1 on the GPU host")
 @need_systemd
 class RealGPU(BusTest):
-    def setUp(self):
-        super().setUp()
+    def start_sampler(self):
         self.env["AGENT_BUS_NVIDIA_SMI"] = os.environ["AGENT_BUS_NVIDIA_SMI"] = "nvidia-smi"
+        self.env["AGENT_BUS_SAMPLE_S"] = "10"
+        self.env["AGENT_BUS_DECISION_MAX_AGE_S"] = os.environ["AGENT_BUS_DECISION_MAX_AGE_S"] = "30"
+        self.sampler_proc = self.bg("sampler")
+        self.wait_sample(timeout=30)
 
-    def test_real_nvidia_view_parses(self):
-        ok, idx, apps, util = runner.nvidia_view()
-        self.assertTrue(ok)
+    def test_real_sampler_parses(self):
+        idx = sampler.index(sampler.read())
+        self.assertTrue(idx)
         self.assertEqual(sorted(idx), list(range(len(idx))))
-        self.assertTrue(all(u.startswith("GPU-") for u in idx.values()))
+        self.assertTrue(all(g["uuid"].startswith("GPU-") and g["state"] == "ok" for g in idx.values()))
 
     @unittest.skipUnless(GPU, "set AGENT_BUS_TEST_GPU to a GPU index with no compute process on it")
     def test_cuda_context_counted_as_job_then_released(self):
         g = int(GPU)
-        ok, idx, apps, _ = runner.nvidia_view()
-        busy = [pid for uuid, pid in apps if uuid == idx.get(g)]
+        idx = sampler.index(sampler.read())
+        busy = [proc["pid"] for proc in idx[g]["procs"]]
         if busy:
             self.skipTest(f"GPU {g} has compute processes {busy}: not free, not used")
         d = self.start(CUDA, str(g))
         log = self.state(d["id"])["log"]
         wait_for(lambda: "ctx" in open(log).read(), 60, what="the CUDA context")
         cg = self.state(d["id"])["units"]["cgroup_path"]
-        clear, mine, other, err = runner.gpu_release_check(d["id"], [g])
+        target = sampler.index(self.wait_sample(time.monotonic(), timeout=30))
+        clear, mine, other, err = runner.gpu_release_check(d["id"], [g], targets=target)
         self.assertIsNone(err)
         self.assertFalse(clear)
         self.assertEqual(len(mine), 1, (mine, other))

@@ -54,6 +54,7 @@ class LeaderExit(unittest.TestCase):
         self.patch(runner, "close_admission")
         self.trace = self.patch(runner.Supervisor, "track_escaped")
         self.gpu = self.patch(runner, "gpu_release_check", return_value=(True, [], [], None))
+        self.patch(runner.sampler, "qualifying", return_value=({}, None))
         self.clock = self.patch(runner.time, "monotonic", return_value=100)
 
     def set_populated(self, populated):
@@ -79,7 +80,6 @@ class LeaderExit(unittest.TestCase):
         self.set_populated(False)
         pid = 42
         ident = {"pid": pid, "boot_id": "boot", "ticks": 17}
-        self.patch(core, "proc_identity", return_value=ident)
         identity = self.patch(core, "identity_state", return_value="alive")
         other = "other-run"
         path = "/agentbus-other.slice"
@@ -95,6 +95,7 @@ class LeaderExit(unittest.TestCase):
                                 identity=[group.stat().st_dev, group.stat().st_ino]))
         self.gpu.return_value = (False, [pid], [], None)
         self.gpu.held = {1: [pid]}
+        self.gpu.identities = {pid: ident}
         self.assertFalse(self.sup.verify()[0])
         self.assertEqual(self.sup.s["unresolved"], {str(pid): ident})
 
@@ -312,7 +313,7 @@ class LeaderExit(unittest.TestCase):
     def test_late_replacement_blocks_reclamation(self):
         self.set_populated(False)
 
-        def replace_on_gpu_check(*args):
+        def replace_on_gpu_check(*args, **kwargs):
             self.props.update(InvocationID="replacement", ExecMainStatus="17")
             return True, [], [], None
 

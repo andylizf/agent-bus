@@ -8,13 +8,13 @@
               slice; private state; heartbeat. A pass that does not complete touches nothing.
   exec:       joins the slice as a scope only through admission (runs/<id>.admit.json under lockf).
   release:    close admission, wait for every exec intent, TERM the slice, KILL and stop it after the grace, then
-              verify: slice gone or unpopulated, and no process of the slice on the entry's GPUs (nvidia-smi).
+              verify: slice gone or unpopulated, then check a fresh GPU sample for remaining processes.
   fallback:   with no user manager, the client is the supervisor; no adoption and no hot update.
 """
 import errno, fcntl, json, os, queue, secrets, signal, stat, subprocess, sys, threading, time
 
 from . import bookings as bk
-from . import core, move
+from . import core, move, sampler
 from .core import Refused, now
 
 STATE_VERSION = int(os.environ.get("AGENT_BUS_TEST_STATE_VERSION") or 1)
@@ -431,46 +431,6 @@ def signal_job_cgroup(fd, path, sig, log):
     return ", ".join(failed[:8])
 
 
-def nvidia_view(timeout=20):
-    """(ok, {index: uuid}, [(uuid, pid)], {index: util}); ok False when a query fails or does not parse. The processes
-    are compute ones (--query-compute-apps) and graphics-only ones (Type G, such as EGL rendering), which only the
-    `-q -d PIDS` report lists, matched to their GPU by PCI bus id. A report that fails, or has no section for a GPU
-    the query listed, makes the whole view unknown rather than empty."""
-    q = lambda *a: subprocess.run([core.NVSMI(), *a, "--format=csv,noheader,nounits"], capture_output=True, text=True,
-                                  timeout=timeout)
-    try:
-        g = q("--query-gpu=index,uuid,utilization.gpu,pci.bus_id")
-        a = q("--query-compute-apps=gpu_uuid,pid")
-        r = subprocess.run([core.NVSMI(), "-q", "-d", "PIDS"], capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return False, {}, [], {}
-    if g.returncode or a.returncode or r.returncode:
-        return False, {}, [], {}
-    idx, util, apps, by_bus = {}, {}, [], {}
-    try:
-        for line in g.stdout.splitlines():
-            if not line.strip():
-                continue
-            i, uuid, u, bus = [x.strip() for x in line.split(",")]
-            idx[int(i)] = uuid
-            util[int(i)] = int(u) if u.isdigit() else None
-            by_bus[bus.upper()] = uuid
-        for line in a.stdout.splitlines():
-            if not line.strip() or "No running" in line:
-                continue
-            uuid, pid = [x.strip() for x in line.split(",")[:2]]
-            apps.append((uuid, int(pid)))
-    except ValueError:
-        return False, {}, [], {}
-    if not set(by_bus) <= core.gpu_report_buses(r.stdout):
-        return False, {}, [], {}
-    for bus, pid, _ in core.graphics_apps(r.stdout):
-        uuid = by_bus.get(bus)
-        if uuid is not None and (uuid, pid) not in apps:
-            apps.append((uuid, pid))
-    return True, idx, apps, util
-
-
 def test_unreadable(pid):
     return str(pid) in (os.environ.get("AGENT_BUS_TEST_UNREADABLE_CGROUP") or "").split(",")
 
@@ -542,47 +502,48 @@ def other_runs_attribution(rid):
     return attr
 
 
-def gpu_release_check(rid, gpus, confirmed=()):
-    """confirmed: identities ({pid, boot_id, ticks}) the owner confirmed are not this run's; each is checked against the
-    process on the GPU when it is classified, after the query, so a pid reused meanwhile is not cleared."""
-    return _gpu_release_check(rid, gpus, [c for c in confirmed if isinstance(c, dict)])
-
-
-def _gpu_release_check(rid, gpus, confirmed):
-    """The GPU half of a release, conservative: (clear, unattributed pids of this user, other processes as 'pid:who',
-    error). Clear only when nvidia-smi answers for every GPU and no process of this user is on them except those another
-    live run of this user positively owns by its records, or that the owner confirmed are not this run's."""
-    ok, idx, apps, _ = nvidia_view()
-    if not ok:
-        return False, [], [], "nvidia-smi failed"
-    uuids = {idx[g] for g in gpus if g in idx}
-    if len(uuids) != len(set(gpus)):
-        return False, [], [], "nvidia-smi does not list every GPU of the entry"
+def gpu_release_check(rid, gpus, confirmed=(), *, targets=None):
+    """Classify sampled owners using their identities. Only the supervisor can authorize a release."""
+    gpu_release_check.held = {}
+    gpu_release_check.identities = {}
+    if targets is None:  # bus reconcile uses the latest display-age sample to list candidates
+        targets = sampler.index(sampler.read())
+    if any(g not in targets or targets[g]["state"] != "ok" for g in gpus):
+        return False, [], [], "GPU sample unavailable or incomplete"
     attr = other_runs_attribution(rid)
     mine, other = [], []
-    by_uuid = {idx[g]: g for g in gpus if g in idx}
     gpu_check_result = {}
-    for uuid, pid in apps:
-        if uuid not in uuids:
-            continue
-        uid, why = (core.UID, None) if test_unreadable(pid) else core.proc_owner(pid)
-        if why == "gone":
-            continue                       # positively gone between the query and the look
-        if why == "error":                 # cannot tell whose it is: held like an unattributed one of ours
-            mine.append(pid)
-            gpu_check_result.setdefault(by_uuid[uuid], set()).add(pid)
-            continue
-        if uid != core.UID:
-            other.append(f"{pid}:{core.owner_name(uid)}")
-        elif any(c["pid"] == pid and core.identity_state(c) == "alive" for c in confirmed):
-            other.append(f"{pid}:{core.USER} (confirmed not this run)")
-        elif (run := attr(pid)):
-            other.append(f"{pid}:{core.USER} ({run})")
-        else:
-            mine.append(pid)
-            gpu_check_result.setdefault(by_uuid[uuid], set()).add(pid)
+    errors = []
+    boot = core.boot_id()
+    for g in gpus:
+        gpu = targets[g]
+        if sampler.unattributed(gpu):
+            errors.append(f"GPU {g} has unattributed memory")
+        for proc in gpu["procs"]:
+            pid = proc["pid"]
+            uid = sampler.process_uid(proc)
+            if uid is None:
+                errors.append(f"GPU {g} has a process with unknown identity (PID {pid})")
+                continue
+            if uid != core.UID:
+                other.append(f"{pid}:{core.owner_name(uid)}")
+                continue
+            ident = dict(pid=pid, ticks=proc["start_ticks"], boot_id=boot)
+            excluded = (any(isinstance(c, dict) and all(c.get(key) == value for key, value in ident.items())
+                            for c in confirmed) and core.identity_state(ident) == "alive")
+            owner = None if excluded else attr(pid)
+            if sampler.process_uid(proc) != uid:
+                errors.append(f"GPU {g} has a process with unknown identity (PID {pid})")
+            elif excluded:
+                other.append(f"{pid}:{core.USER} (confirmed not this run)")
+            elif owner:
+                other.append(f"{pid}:{core.USER} ({owner})")
+            else:
+                mine.append(pid)
+                gpu_release_check.identities[pid] = ident
+                gpu_check_result.setdefault(g, set()).add(pid)
     gpu_release_check.held = {g: sorted(p) for g, p in gpu_check_result.items()}   # per GPU, for a partial hold
-    return not mine, sorted(set(mine)), sorted(set(other)), None
+    return not mine and not errors, sorted(set(mine)), sorted(set(other)), ", ".join(errors) or None
 
 
 def in_cgroup_fn(cg_rel, uid):
@@ -1101,6 +1062,8 @@ class Supervisor:
                             job_exited_before=s.get("exit_status") is not None)
         s["entry_state"] = "stopping"
         s["state"] = "stopping"
+        s.pop("check_started_mono", None)
+        s.pop("check_board_blocked", None)
         notice(self.rid, s, self.hooks, "release-started", reason=reason)
 
     def track_escaped(self):
@@ -1192,7 +1155,7 @@ class Supervisor:
                 if self.s["exit_status"] < 0:
                     self.s["exit_status"] = 128 - self.s["exit_status"]
 
-    def verify(self):
+    def verify(self, board=None):
         """(released, remains). Slice gone (ENOENT twice, one pass apart) or unpopulated, and GPUs clear."""
         s = self.s
         remains = []
@@ -1225,11 +1188,22 @@ class Supervisor:
         gpus = s["gpus"]            # every one of the run's original GPUs, a partially released one included
         confirmed = [r for r in s.get("reconciled", []) if isinstance(r, dict)]
         confirmed_now = {r["pid"] for r in confirmed if core.identity_state(r) == "alive"}
-        clear, mine, other, err = gpu_release_check(self.rid, gpus, confirmed)
+        self.gpu_decision_sample = None
+        if gone:
+            entries = board.entries() if board is not None and board.ok else None
+            self.prepare_gpu_check(entries)
+            self.gpu_decision_sample = sampler.read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) or {}
+            targets, err = sampler.qualifying(s, self.gpu_decision_sample)
+            clear, mine, other = False, [], []
+            if not err:
+                clear, mine, other, err = gpu_release_check(self.rid, gpus, confirmed, targets=targets)
+        else:
+            s.pop("check_started_mono", None)
+            clear, mine, other, err = False, [], [], None
         held = dict(getattr(gpu_release_check, "held", {}) or {}) if mine else {}
         unres = s.setdefault("unresolved", {})
-        for pid in mine:                     # keep the identity until exit, attribution, or owner confirmation
-            ident = core.proc_identity(pid)
+        for pid in mine:                     # keep the sampled identity until exit, attribution, or owner confirmation
+            ident = getattr(gpu_release_check, "identities", {}).get(pid)
             if ident and str(pid) not in unres:
                 unres[str(pid)] = ident
         attribution = None
@@ -1245,6 +1219,15 @@ class Supervisor:
                 if attribution(pid) and core.identity_state(ident) == "alive":
                     del unres[k]
         alive_unres = sorted(int(k) for k in unres)
+        if gone and (err or mine or alive_unres):
+            previous = s.get("gpu_diagnostics", {})
+            if previous.get("boot_id") != core.boot_id() or now() - previous.get("at", 0) >= 60:
+                s["gpu_diagnostics"] = dict(sampler.diagnostics(gpus, self.gpu_decision_sample),
+                                            at=now(), boot_id=core.boot_id())
+        else:
+            s.pop("gpu_diagnostics", None)
+        if gone and not err:
+            _, err = sampler.qualifying(s, self.gpu_decision_sample)
         if alive_unres and not err:
             clear = False                   # alive anywhere, on a GPU now or not: the run is not released
             if not mine:
@@ -1259,6 +1242,7 @@ class Supervisor:
                            f"{','.join(map(str, mine))} (bus reconcile {self.rid})")
         s["_other_on_gpus"] = other
         if err:                       # a failed scan proves nothing about any GPU: the entry claims them all again
+            s["state"] = s["entry_state"] = "stopping"
             s["gpus_released"] = []
             s.pop("gpus_released_checked", None)
             if s.get("held_gpus") is not None:
@@ -1278,7 +1262,19 @@ class Supervisor:
             s["gpus_released"] = sorted(set(gpus) - set(cur_held)) if (gone and not err and mine) else []
         s["_reconcile"] = dict(pids=mine, held=cur_held, released=sorted(set(gpus) - set(cur_held))) \
             if (gone and not err and mine) else None
-        return gone and clear, remains
+        return gone and clear and not err, remains
+
+    def prepare_gpu_check(self, entries):
+        s = self.s
+        previous = s.get("check_board_blocked")
+        blocked = bool(overlapping_entries(entries, s)) if entries is not None else previous
+        restart = ("check_started_mono" not in s or s.get("check_boot_id") != core.boot_id()
+                   or (previous and not blocked))
+        s["check_board_blocked"] = blocked
+        if restart:
+            sampler.begin_check(s)
+        if restart or previous != blocked:
+            self.save()
 
     def mark_reconcile(self, board=None):
         """Hold only the GPUs that carry a process nobody's records explain; the run's other GPUs are released now
@@ -1295,6 +1291,7 @@ class Supervisor:
             s["gpus_released"] = rc["released"]     # a GPU an unresolved process moved onto is held again
             notice(self.rid, s, self.hooks, "needs-reconcile", pids=rc["pids"], gpus_held=rc["held"],
                    gpus_released=s["gpus_released"],
+                   gpu_diagnostics=s.get("gpu_diagnostics"),
                    action=f"stop them, or confirm they are not this run's: bus reconcile {self.rid} --confirm <pid>")
             if board is not None and newly:
                 for req in (s.get("release") or {}).get("requesters_full", []):
@@ -1339,7 +1336,7 @@ class Supervisor:
             if s["mode"] == "systemd" and t - (r["kill_wall"] or t) > 1 and (
                     slice_state(s["units"]["cgroup_path"]) == "populated" or self.escaped_live()):
                 self.stop_signal("KILL")        # anything placed in the slice after the stop is the run's too
-            ok, remains = self.verify()
+            ok, remains = self.verify(board)
             r["remains"] = remains
             if ok:
                 return self.finish(board, released=True)
@@ -1351,7 +1348,8 @@ class Supervisor:
         if time.time() - (r.get("told") or 0) >= 60:
             r["told"] = time.time()
             what = "; ".join(r.get("remains") or []) or "checking"
-            notice(self.rid, self.s, self.hooks, "stopping", remains=r.get("remains"))
+            notice(self.rid, self.s, self.hooks, "stopping", remains=r.get("remains"),
+                   gpu_diagnostics=self.s.get("gpu_diagnostics"))
             for req in r.get("requesters_full", []):
                 self.reply(board, req, "yes", f"stopping, not yet free: {what}")
 
@@ -1572,7 +1570,7 @@ class Supervisor:
             if waiting:
                 self.hold_main_cleanup(waiting)
                 return
-        ok, remains = (False, [f"exec {e} outstanding" for e in out]) if out else self.verify()
+        ok, remains = (False, [f"exec {e} outstanding" for e in out]) if out else self.verify(board)
         if ok:
             if systemd:
                 try:
@@ -1584,6 +1582,10 @@ class Supervisor:
                 if waiting:
                     self.hold_main_cleanup(waiting)
                     return
+            _, expired = sampler.qualifying(s, self.gpu_decision_sample)
+            if expired:
+                self.hold_main_cleanup(expired)
+                return
             s["end_reason"] = f"exited rc={s.get('exit_status')}"
             self.finish(board, released=False, main_exit=systemd)
             return
@@ -1617,6 +1619,8 @@ class Supervisor:
             or recover_cgroup(s["units"]["slice"])
         s.pop("handoff_starting", None)
         s.pop("handoff_waits", None)
+        s.pop("check_started_mono", None)
+        s.pop("check_board_blocked", None)
         s["state"] = s["entry_state"] = "running"
         s["main_started"] = s.get("main_started") or now()
         with admit_lock(self.rid):       # exec opens only once the handoff is done and the job runs
@@ -1624,6 +1628,28 @@ class Supervisor:
             if a.get("admission") == "handoff":
                 a["admission"] = "open"
                 admit_write(self.rid, a)
+
+    def try_handoff(self, board, entries):
+        s = self.s
+        self.prepare_gpu_check(entries)
+        sample = sampler.read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) or {}
+        s["handoff_waits"] = handoff_waits(entries, s, sample)
+        if s["handoff_waits"]:
+            return
+        s["handoff_starting"] = True
+        self.save()          # a supervisor restarting here checks the unit before attempting a launch
+        board.recheck()
+        latest = handoff_entries(board) if board.ok and not board.pending else None
+        if latest is None:
+            s["handoff_waits"] = ["board entries unavailable: waiting"]
+        else:
+            self.prepare_gpu_check(latest)
+            s["handoff_waits"] = handoff_waits(latest, s, sample)
+        if s["handoff_waits"]:
+            s.pop("handoff_starting", None)
+            return
+        self.start_main()
+        notice(self.rid, s, self.hooks, "started", note="handoff complete")
 
     # --- one pass
 
@@ -1635,6 +1661,11 @@ class Supervisor:
         s = self.s
         t0 = time.monotonic()
         t = now()
+        if s["mode"] == "fallback":
+            try:
+                sampler.start_fallback(own_bus())
+            except OSError as e:
+                print(f"bus: cannot start fallback sampler: {e}", file=sys.stderr)
         board = None
         try:
             pin = s["board"]
@@ -1740,14 +1771,7 @@ class Supervisor:
                 elif known == "absent" and not with_board:
                     s["handoff_waits"] = ["board unreadable or its identity changed: waiting"]
                 elif known == "absent":
-                    # a first start, or one a crash interrupted: either way the GPUs are checked again first
-                    waits = handoff_waits(board, entries, s) if with_board else ["board identity changed"]
-                    s["handoff_waits"] = waits
-                    if not waits:
-                        s["handoff_starting"] = True
-                        self.save()          # progress first: a crash from here on finds the unit, not a new start
-                        self.start_main()
-                        notice(self.rid, s, self.hooks, "started", note="handoff complete")
+                    self.try_handoff(board, entries)
                 else:
                     s["pending_verification"] = "systemd did not answer about the job's unit"
             # requests and bookings (board records): only with the board's identity intact
@@ -1814,9 +1838,10 @@ class Supervisor:
     def sample(self):
         """Every SAMPLE_EVERY passes: the GPUs' utilization, kept privately; under 5% for 30 min marks idle backfill."""
         s = self.s
-        ok, idx, apps, util = nvidia_view()
-        if not ok:
+        rows = sampler.index(sampler.read())
+        if any(g not in rows or rows[g]["state"] != "ok" for g in s["gpus"]):
             return
+        util = {g: rows[g]["util"] for g in s["gpus"]}
         u = max((util.get(g) or 0) for g in s["gpus"])
         try:
             with open(os.path.join(core.private_dir("usage"), f"{self.rid}.jsonl"), "a") as f:
@@ -1898,6 +1923,8 @@ class Supervisor:
             return s["state"]
         if s.get("handoff"):
             s["state"] = s["entry_state"] = "waiting-handoff"
+            sampler.begin_check(s)
+            self.save()
             return s["state"]
         known = "exists" if s.get("main_started") else main_unit_state(s["units"]["main"])
         if known == "exists":
@@ -1944,27 +1971,39 @@ class _NoBoard:
         return None
 
 
-def handoff_waits(board, entries, s):
+def overlapping_entries(entries, s):
+    return [e for e in entries if e["id"] != s["id"] and set(e["gpus"]) & set(s["gpus"])]
+
+
+def handoff_entries(board):
+    if board.dir("agents") is None:
+        return None
+    warnings = len(board.warnings)
+    entries = bk.entries_with_occupancy(board)
+    return entries if len(board.warnings) == warnings else None
+
+
+def handoff_waits(entries, s, sample):
     """What an exclusive scheduled launch still waits for: every other entry on its GPUs (an entry is on the board until
     its owner's release has been verified and it is archived, so a stale heartbeat does not end the wait), every GPU
     that nvidia-smi does not identify, and any process of anyone on them."""
     waits = []
-    for e in entries:
-        if e["id"] != s["id"] and set(e["gpus"]) & set(s["gpus"]):
-            occ = "" if e.get("occupancy") == "live" else ", occupancy unknown"
-            waits.append(f"entry {e['id']} ({e['user']}, {e['state']}{occ})")
-    ok, idx, apps, _ = nvidia_view()
-    if not ok:
-        waits.append("nvidia-smi failed")
-    else:
-        missing = [g for g in s["gpus"] if not idx.get(g)]
-        if missing:
-            waits.append(f"GPUs {core.gpu_text(missing)} not identified by nvidia-smi")
-        uuids = {idx.get(g) for g in s["gpus"] if idx.get(g)}
-        for uuid, pid in apps:
-            if uuid in uuids:
-                uid = core.proc_uid(pid)
-                waits.append(f"process {pid} ({core.owner_name(uid) if uid is not None else '?'})")
+    for e in overlapping_entries(entries, s):
+        occ = "" if e.get("occupancy") == "live" else ", occupancy unknown"
+        waits.append(f"entry {e['id']} ({e['user']}, {e['state']}{occ})")
+    targets, err = sampler.qualifying(s, sample)
+    if err:
+        return waits + [err]
+    for g, gpu in targets.items():
+        if sampler.unattributed(gpu):
+            waits.append(f"GPU {g} has unattributed memory")
+        for proc in gpu["procs"]:
+            uid = sampler.process_uid(proc)
+            owner = core.owner_name(uid) if uid is not None else "unknown identity"
+            waits.append(f"process {proc['pid']} ({owner})")
+    _, expired = sampler.qualifying(s, sample)
+    if expired:
+        waits.append(expired)
     return waits
 
 
@@ -2295,7 +2334,7 @@ def cmd_reconcile(rid, confirm):
         bad = [p for p in confirm if int(p) not in waiting]
         if bad:
             raise Refused(f"{', '.join(map(str, bad))}: not among the processes waiting on this run's reconciliation")
-        idents = [recorded.get(int(p)) or core.proc_identity(int(p)) for p in confirm]
+        idents = [recorded.get(int(p)) or gpu_release_check.identities.get(int(p)) for p in confirm]
         if any(i is None for i in idents):
             raise Refused("a process to confirm is gone already: nothing to confirm")
         core.write_private(os.path.join(ctl_dir(rid), f"reconcile-{time.time():.3f}.json"), dict(identities=idents))

@@ -6,6 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import core
+from .sampler import MARGIN_MB as IN_USE_MB
 
 TZ = ZoneInfo("America/New_York")
 ROBOTS = "noindex, nofollow, noarchive"
@@ -59,7 +60,6 @@ def occupants(g):
 
 UNKNOWN = "Unknown user"
 OCCUPANT_WARNINGS = {"off": "Not on board", "unknown": "Owner unknown", "unresolved": "Run attribution unresolved"}
-IN_USE_MB = 2048  # a CUDA context alone stays below this; more memory, or any utilization, is someone's work
 
 
 def in_use(g):
@@ -70,6 +70,8 @@ def gpu_status(g, entries):
     """(state, label) for a GPU. A GPU that reads as in use is never Free, whether or not anyone is listed."""
     if not g["available"]:
         return "unknown", "Unavailable"
+    if g.get("unattributed"):
+        return "unattributed", "In use, owner unknown"
     if not in_use(g):
         return ("claimed", "Claimed") if entries else ("free", "Free")
     named = [u for u in g["users"] if u != UNKNOWN]
@@ -368,6 +370,9 @@ def render(data, snapshot=False):
     upcoming = sum(b["start"] > now for b in bookings)
     notes = "".join(f'<p class="warn">{esc(message)}</p>' for message in data["notices"])
     mode = "Snapshot" if snapshot else "Live"
+    source = next((g["source"] for g in gpus if g.get("source")), "")
+    if source:
+        mode += f" · {esc(source)}"
     board = f'<span class="muted"> · <code>{esc(data["board"])}</code></span>' if data["board"] else ""
     refresh = "" if snapshot else '<meta http-equiv="refresh" content="60">'
     return f'''<!doctype html>
