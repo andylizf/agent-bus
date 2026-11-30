@@ -174,6 +174,8 @@ The sampler runs one driver sweep per user every 10 seconds and writes a private
 switching readers. Automatic upgrades check it again after takeover. For a manual build switch, start it with
 `bin/bus sampler --install-service` from the candidate checkout. During rollback, return the supervisors, private page, and public feed to the
 previous build with direct GPU queries. Stop `agent-bus-sampler.service` once every reader is on that build.
+An automatic upgrade enables a new sampler only after confirming takeover. If the upgrade rolls back, it
+restores the readers before undoing the sampler changes made by the trial.
 
 Without a user manager, the installer starts a detached sampler. A foreground fallback supervisor can also start
 the singleton on the node. The runtime snapshot is normally in `$XDG_RUNTIME_DIR/agent-bus/gpus.json`

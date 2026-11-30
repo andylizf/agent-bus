@@ -51,10 +51,14 @@ def transaction(previous, *, fail):
     commit = ("b" if fail else "c") * 40
     core.write_private(Path(candidate, runner.BUILD_RELEASE), dict(tag=tag, base=tag, commit=commit))
     plan = dict(previous=old, build=Path(candidate).name, commit=commit, **{"from": "v2.0.13", "to": tag})
+    selected = False
 
     def flip(build):
+        nonlocal selected
         cli.flip(build)
-        if fail and build == candidate:
+        if build == candidate:
+            selected = True
+        if fail == "after" and build == candidate:
             set_driver(Path(os.environ["AGENT_BUS_TEST_GPUS"]), [])
             snapshot = Path(os.environ["AGENT_BUS_SAMPLE_DIR"], "gpus.json")
             wait_for(lambda: (core.read_private(snapshot) or {}).get("failed"), "failed sample after the switch")
@@ -63,12 +67,12 @@ def transaction(previous, *, fail):
     with patch.object(auto_upgrade, "update", return_value=(candidate, plan)), \
          patch.object(auto_upgrade, "TAKEOVER_S", 20):
         result, rc = auto_upgrade.check(flip)
-    print(json.dumps(dict(result=result, rc=rc)))
+    print(json.dumps(dict(result=result, rc=rc, candidate_selected=selected)))
 
 
 def gate(previous):
     sys.path.insert(0, str(ROOT / "lib"))
-    from agentbus import cli, core, runner, sampler
+    from agentbus import cli, core, runner, sampler, sampler_rollout
 
     with tempfile.TemporaryDirectory(prefix="agent-bus-sampler-upgrade-") as tmp:
         root = Path(tmp)
@@ -113,20 +117,67 @@ def gate(previous):
                 assert int(before["MainPID"]) > 0 and before["InvocationID"]
 
                 args = (sys.executable, str(Path(__file__).resolve()), str(previous), "--transaction")
-                failure = json.loads(command(*args, "--fail", env=env))
-                assert failure["rc"] == 1 and "GPU sampler did not publish" in failure["result"], failure
-                assert runner.installed_build() == old
-                assert runner.unit_props(info["main_unit"], *fields) == before
+                unit = cli.sampler_service_name()
+
+                def enabled():
+                    return runner.sysctl("is-enabled", unit)[1].strip() in ("enabled", "enabled-runtime")
+
+                def fail_trial(when):
+                    set_driver(spec, [] if when == "before" else gpus)
+                    result = json.loads(command(*args, "--fail", when, env=env))
+                    assert result["rc"] == 1 and "GPU sampler did not publish" in result["result"], result
+                    assert result["candidate_selected"] == (when == "after"), result
+                    assert runner.installed_build() == old
+                    assert runner.unit_props(info["main_unit"], *fields) == before
+                    wait_for(lambda: not sampler_rollout.record_path().exists(), "sampler trial cleanup")
+                    return result["result"]
+
+                def stopped_writer():
+                    props = runner.unit_props(unit, "ActiveState", "MainPID")
+                    assert props.get("ActiveState") == "inactive" and props.get("MainPID") == "0", props
+                    assert not enabled()
+                    last = sampler.read(float("inf"))
+                    assert last and last["failed"] and last["start_ticks"] is not None, last
+                    ident = dict(pid=last["pid"], ticks=last["start_ticks"], boot_id=last["boot_id"])
+                    assert core.identity_state(ident) == "gone", ident
+                    fd = sampler._lock()
+                    assert fd is not None, "trial writer still holds the sampler lock"
+                    os.close(fd)
+
+                for when in ("before", "after"):
+                    failure = fail_trial(when)
+                    stopped_writer()
+                    assert runner.unit_props(unit, "LoadState")["LoadState"] == "not-found"
+                    assert not unit_file.exists()
+
+                set_driver(spec, gpus)
+                cli.install_sampler_service(str(ROOT / "bin" / "bus"))
+                live = wait_for(lambda: sampler.read() if (sampler.read() or {}).get("gpus") else None,
+                                "pre-existing sampler")
+                original = unit_file.read_bytes()
+                assert enabled()
+                fail_trial("after")
+                assert runner.unit_props(unit, "ActiveState", "MainPID") == {
+                    "ActiveState": "active", "MainPID": str(live["pid"])}
+                assert enabled() and unit_file.read_bytes() == original
+
+                runner.sysctl("disable", "--runtime", "--now", unit)
+                assert not enabled() and unit_file.read_bytes() == original
+                fail_trial("after")
+                stopped_writer()
+                assert unit_file.read_bytes() == original
+                unit_file.unlink()
+                runner.sysctl("daemon-reload")
 
                 set_driver(spec, gpus)
                 upgraded = json.loads(command(*args, env=env))
-                assert upgraded == {"rc": 0, "result": "upgraded v2.0.13 to v2.0.99"}, upgraded
+                assert upgraded == {"rc": 0, "result": "upgraded v2.0.13 to v2.0.99", "candidate_selected": True}, upgraded
                 assert runner.installed_build() != old
                 assert runner.unit_props(info["main_unit"], *fields) == before
                 assert runner.load_state(rid)["state"] == "running"
                 snapshot = sampler.read()
                 assert set(sampler.index(snapshot)) == {0, 1}, snapshot
-                unit = cli.sampler_service_name()
+                wait_for(enabled, "sampler enablement after the completed upgrade")
                 service = runner.unit_props(unit, "ActiveState", "MainPID", "WatchdogTimestampMonotonic")
                 assert service["ActiveState"] == "active" and int(service["MainPID"]) == snapshot["pid"], service
                 first_tick = int(service["WatchdogTimestampMonotonic"])
@@ -135,7 +186,8 @@ def gate(previous):
                 age = sampler.mono() - snapshot["ended_mono"]
                 release = json.loads(command(*bus, "release", rid, "--wait", "40", "--json", env=env))
                 assert release["released"], release
-                print(json.dumps(dict(upgrade=upgraded["result"], rollback=failure["result"], watchdog=True,
+                print(json.dumps(dict(upgrade=upgraded["result"], rollback=failure, watchdog=True,
+                                      absent_cleanup=["before", "after"], active_preserved=True, disabled_preserved=True,
                                       age_s=round(age, 3), gpu_count=2, release=release["released"])), flush=True)
             finally:
                 units = runner.sysctl("list-units", "--all", "--plain", "--no-legend", prefix + "*")[1]
@@ -150,7 +202,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("previous", type=Path, help="source tree for the v2.0.13 baseline")
     parser.add_argument("--transaction", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--fail", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--fail", choices=("before", "after"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.transaction:
         transaction(args.previous.resolve(), fail=args.fail)

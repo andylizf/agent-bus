@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from time import time as wall_time
 
-from . import core, runner
+from . import core, runner, sampler_rollout
 from .core import Refused
 
 REPO = "https://github.com/andylizf/agent-bus.git"
@@ -453,6 +453,7 @@ def rollback(state, flip, reason):
             runner.adopt_runs(only=set(active))
             wait_for_takeover(os.path.basename(previous), active, after_ns=restored_at_ns)
             state["last_result"] = f"{result}; previous build supervising all live runs"
+        sampler_rollout.rollback(pending)
         del state["pending"]
     except (OSError, Refused) as e:
         state["last_result"] = f"{result}; rollback recovery failed: {e}"

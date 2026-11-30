@@ -64,10 +64,13 @@ def main():
                 second = wait_sample(state["check_started_mono"])
                 targets, err = sampler.qualifying(state, second)
                 assert not err, (err, [(g["index"], g["state"]) for g in second["gpus"]])
-                assert second["seq"] == first["seq"] + 1
+                sweeps = second["seq"] - first["seq"]
+                assert sweeps > 0, (first["seq"], second["seq"])
                 assert second["source"] == "nvidia-smi"
                 assert all(g["minor"] is not None for g in targets.values())
-                assert 9.5 <= second["started_mono"] - first["started_mono"] <= 12
+                # The intervening sweep may already have started when the check begins.
+                interval = (second["started_mono"] - first["started_mono"]) / sweeps
+                assert 9.5 <= interval <= 12, (first["seq"], second["seq"], interval)
                 path = root / "sample" / "gpus.json"
                 assert path.stat().st_mode & 0o777 == 0o600
                 with patch.object(sampler, "_smi", side_effect=AssertionError("reader queried the driver")):
@@ -78,7 +81,7 @@ def main():
                 sampler_check = next(c for c in doctor["checks"] if c["check"] == "GPU sampler")
                 assert sampler_check["ok"], sampler_check
                 print(json.dumps(dict(source=second["source"], gpu_count=len(targets), seq=[first["seq"], second["seq"]],
-                                      interval_s=round(second["started_mono"] - first["started_mono"], 3),
+                                      interval_s=round(interval, 3),
                                       sample_s=round(second["ended_mono"] - second["started_mono"], 3),
                                       doctor=sampler_check["detail"])), flush=True)
         except Exception:

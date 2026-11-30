@@ -3,7 +3,7 @@ import argparse, hashlib, json, os, pwd, secrets, shlex, shutil, subprocess, sys
 from contextlib import contextmanager
 
 from . import bookings as bk
-from . import auto_upgrade, core, move, runner, sampler
+from . import auto_upgrade, core, move, runner, sampler, sampler_rollout
 from .core import Refused, now
 
 USAGE = """bus: coordinate a shared GPU host through a board directory (agent-bus v2)
@@ -576,7 +576,16 @@ def cmd_upgrade_probe(a):
                 raise Refused("cannot verify the sampler against the pinned board")
             count = board.ngpus
         before_switch = runner.build_root(core.BIN()) != runner.build_root()
-        require_sampler(runner.own_bus(), count, start=before_switch, systemd=True)
+        bus = runner.own_bus()
+        if before_switch:
+            try:
+                sampler_rollout.start(pending, bus, *sampler_service_unit(bus))
+                require_sampler(bus, count, start=False, systemd=True, wait=18)
+            except (OSError, Refused):
+                sampler_rollout.rollback(pending)
+                raise
+        else:
+            require_sampler(bus, count, start=False, systemd=True)
     out(dict(build=runner.build_id(), state_version=runner.STATE_VERSION))
 
 
@@ -779,6 +788,7 @@ def parser():
     p("_auto-upgrade-timer", cmd_auto_timer)
     p("_auto-upgrade-recover", cmd_auto_recover)
     p("_upgrade-probe", cmd_upgrade_probe).add_argument("runs", nargs="*")
+    p("_sampler-trial-recover", lambda a: sampler_rollout.recover(a.token)).add_argument("token")
     s = p("_setup-board", cmd_setup_board)
     s.add_argument("board")
     s.add_argument("target", nargs="?", default=None)
@@ -838,11 +848,10 @@ def sampler_service_name():
     return "agent-bus-sampler.service" if prefix == "agentbus" else f"{core.component(prefix)}-sampler.service"
 
 
-def install_sampler_service(bus):
+def sampler_service_unit(bus):
     name = sampler_service_name()
     fqdn = os.uname().nodename
     path = os.path.join(core.env_path("XDG_CONFIG_HOME", "~/.config"), "systemd", "user")
-    os.makedirs(path, exist_ok=True)
     # systemd parses JSON-style quoted strings and expands percent specifiers.
     def quote(value):
         return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
@@ -853,6 +862,13 @@ def install_sampler_service(bus):
                f"\n[Service]\nType=exec\nExecStart=:{quote(sys.executable)} -IB {quote(bus)} sampler\n"
                f"{env}NotifyAccess=main\nWatchdogSec={sampler.WATCHDOG_S}\nWatchdogSignal=SIGKILL\n"
                "Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n")
+    return unit, content
+
+
+def install_sampler_service(bus):
+    unit, content = sampler_service_unit(bus)
+    name = os.path.basename(unit)
+    os.makedirs(os.path.dirname(unit), exist_ok=True)
     try:
         with open(unit) as stream:
             previous = stream.read()
@@ -873,7 +889,7 @@ def install_sampler_service(bus):
             raise Refused(f"sampler service: {stderr.strip() or stdout.strip()}")
 
 
-def require_sampler(bus, count, *, start, systemd=None):
+def require_sampler(bus, count, *, start, systemd=None, wait=None):
     if systemd is None:
         systemd = runner.user_manager_ok()
     if start:
@@ -881,7 +897,7 @@ def require_sampler(bus, count, *, start, systemd=None):
             install_sampler_service(bus)
         else:
             sampler.start_fallback(bus)
-    deadline = time.monotonic() + (18 if start else 0)
+    deadline = time.monotonic() + ((18 if start else 0) if wait is None else wait)
     while True:
         pid = None
         if systemd:
@@ -918,7 +934,7 @@ def main(argv=None):
             print("bus: give the command after --", file=sys.stderr)
             return 2
     explicit_opt_out = a.cmd == "auto-upgrade" and a.action == "off"
-    if a.cmd not in ("_install", "_upgrade-probe", "sampler"):
+    if a.cmd not in ("_install", "_upgrade-probe", "_sampler-trial-recover", "sampler"):
         timer = not explicit_opt_out and a.cmd not in ("_auto-upgrade-setup", "_auto-upgrade-recover")
         try:
             auto_upgrade.bootstrap(timer=timer)
