@@ -427,7 +427,7 @@ def cmd_doctor(a):
     sample = sampler.read()
     targets = sampler.index(sample)
     check("GPU sampler", bool(targets) and all(targets.get(g, {}).get("state") == "ok" for g in range(ngpus)),
-          f"{sample['source']}, seq {sample['seq']}, age {time.monotonic() - sample['ended_mono']:.1f}s"
+          f"{sample['source']}, seq {sample['seq']}, age {sampler.mono() - sample['ended_mono']:.1f}s"
           if sample else "no current snapshot")
     upgrade = auto_upgrade.doctor(um, lin == "yes")
     if a.json:
@@ -568,6 +568,15 @@ def cmd_auto_recover(a):
 def cmd_upgrade_probe(a):
     for rid in a.runs:
         runner.state_for_supervision(rid)
+    pending = auto_upgrade.read_state().get("pending") or {}
+    if pending.get("build") == runner.build_id():
+        conf = core.load_conf()
+        with core.Board.from_pin(conf) as board:
+            if not board.ok or board.pending or board.host != core.HOST:
+                raise Refused("cannot verify the sampler against the pinned board")
+            count = board.ngpus
+        before_switch = runner.build_root(core.BIN()) != runner.build_root()
+        require_sampler(runner.own_bus(), count, start=before_switch, systemd=True)
     out(dict(build=runner.build_id(), state_version=runner.STATE_VERSION))
 
 
@@ -605,12 +614,15 @@ def cmd_install(a):
             raise Refused(f"{b.path} must have a root and config owned and writable only by {owner}")
         if b.host != host or host != core.HOST or not core.HOST_NAME.fullmatch(os.uname().nodename):
             raise Refused(f"install on the verified board host {host}")
+        count = b.ngpus
         conf.update(b.pin_fields(), host=host)
     with auto_upgrade.lock():
         auto_upgrade.settle(flip)
         if auto_upgrade.read_state().get("pending"):
             raise Refused("previous upgrade recovery is incomplete; see bus doctor")
         build = copy_build(a.src)
+        if getattr(a, "prepare_sampler", False):
+            require_sampler(os.path.join(build, "bin", "bus"), count, start=True)
         flip(build)
         core.save_conf(conf)
         auto_upgrade.confirm_manual(build)
@@ -780,6 +792,7 @@ def parser():
     s.add_argument("--board", required=True)
     s.add_argument("--board-owner")
     s.add_argument("--print-host", action="store_true")
+    s.add_argument("--prepare-sampler", action="store_true", help=argparse.SUPPRESS)
     s = p("move-board", cmd_move_board, "archive a board and create its replacement")
     s.add_argument("--allow-live-runs", action="store_true",
                    help="allow confirmed move-capable live runs that will be invisible on the new board")
@@ -793,6 +806,7 @@ def parser():
     group = s.add_mutually_exclusive_group()
     group.add_argument("--install-service", action="store_true", help="install and start the host-pinned user service")
     group.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+    group.add_argument("--guard-fd", type=int, help=argparse.SUPPRESS)
     return ap
 
 
@@ -804,31 +818,85 @@ def cmd_page(a):
 
 
 def cmd_sampler(a):
+    if a.guard_fd is not None:
+        return sampler.guard(runner.own_bus(), a.guard_fd)
     if not a.install_service:
         return sampler.run(a.lock_fd)
     fqdn = os.uname().nodename
     if core.load_conf().get("host") != core.HOST or not core.HOST_NAME.fullmatch(fqdn):
         raise Refused("install the sampler on the pinned board host")
+    with core.Board.from_pin(core.load_conf()) as board:
+        if not board.ok or board.pending:
+            raise Refused("cannot verify the sampler against the pinned board")
+        count = board.ngpus
     bus = os.path.join(copy_build(runner.build_root()), "bin", "bus")
-    if not runner.user_manager_ok():
-        return sampler.start_fallback(bus)
+    require_sampler(bus, count, start=True)
+
+
+def sampler_service_name():
+    prefix = core.PREFIX()
+    return "agent-bus-sampler.service" if prefix == "agentbus" else f"{core.component(prefix)}-sampler.service"
+
+
+def install_sampler_service(bus):
+    name = sampler_service_name()
+    fqdn = os.uname().nodename
     path = os.path.join(core.env_path("XDG_CONFIG_HOME", "~/.config"), "systemd", "user")
     os.makedirs(path, exist_ok=True)
     # systemd parses JSON-style quoted strings and expands percent specifiers.
     def quote(value):
         return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
-    settings = ("AGENT_BUS_SAMPLE_S", "AGENT_BUS_SAMPLE_DIR", "AGENT_BUS_NVIDIA_SMI")
+    settings = ("AGENT_BUS_SAMPLE_S", "AGENT_BUS_SAMPLE_DIR", "AGENT_BUS_NVIDIA_SMI", "AGENT_BUS_TEST_GPUS")
     env = "".join(f"Environment={quote(k + '=' + os.environ[k])}\n" for k in settings if k in os.environ)
-    prefix = core.PREFIX()
-    name = "agent-bus-sampler.service" if prefix == "agentbus" else f"{core.component(prefix)}-sampler.service"
-    with open(os.path.join(path, name), "w") as stream:
-        stream.write(f"[Unit]\nDescription=agent-bus shared GPU sampler\nConditionHost={fqdn}\n"
-                     f"\n[Service]\nExecStart=:{quote(sys.executable)} -IB {quote(bus)} sampler\n"
-                     f"{env}Restart=on-failure\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n")
-    for action in (("daemon-reload",), ("enable", "--now", name)):
-        rc, stdout, stderr = runner.sysctl(*action)
+    unit = os.path.join(path, name)
+    content = (f"[Unit]\nDescription=agent-bus shared GPU sampler\nConditionHost={fqdn}\n"
+               f"\n[Service]\nType=exec\nExecStart=:{quote(sys.executable)} -IB {quote(bus)} sampler\n"
+               f"{env}NotifyAccess=main\nWatchdogSec={sampler.WATCHDOG_S}\nWatchdogSignal=SIGKILL\n"
+               "Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n")
+    try:
+        with open(unit) as stream:
+            previous = stream.read()
+    except FileNotFoundError:
+        previous = None
+    actions = []
+    if previous != content:
+        tmp = unit + f".new-{secrets.token_hex(4)}"
+        with open(tmp, "x") as stream:
+            stream.write(content)
+        os.replace(tmp, unit)
+        actions.append(("daemon-reload",))
+    actions.append(("enable", unit))
+    actions.append(("restart" if previous is not None and previous != content else "start", "--no-block", name))
+    for action in actions:
+        rc, stdout, stderr = runner.sysctl(*action, timeout=4)
         if rc:
             raise Refused(f"sampler service: {stderr.strip() or stdout.strip()}")
+
+
+def require_sampler(bus, count, *, start, systemd=None):
+    if systemd is None:
+        systemd = runner.user_manager_ok()
+    if start:
+        if systemd:
+            install_sampler_service(bus)
+        else:
+            sampler.start_fallback(bus)
+    deadline = time.monotonic() + (18 if start else 0)
+    while True:
+        pid = None
+        if systemd:
+            ok, props = runner.unit_query(sampler_service_name(), "ActiveState", "MainPID")
+            if ok and props.get("ActiveState") == "active":
+                pid = props.get("MainPID")
+        sample = sampler.read()
+        targets = sampler.index(sample)
+        if sample and all(targets.get(i, {}).get("state") == "ok" for i in range(count)):
+            if not systemd or (pid == str(sample["pid"]) and sample["start_ticks"] is not None
+                               and core.proc_ticks(sample["pid"]) == sample["start_ticks"]):
+                return
+        if time.monotonic() >= deadline:
+            raise Refused("GPU sampler did not publish a fresh, covering snapshot")
+        time.sleep(0.2)
 
 
 def main(argv=None):

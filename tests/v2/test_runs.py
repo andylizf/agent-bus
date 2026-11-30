@@ -508,6 +508,8 @@ printf '%s\\n' "$event" >> "{events}"
     def adopt_timer(self):
         name = f"{self.prefix}-adopt"
         env = dict(self.env, AGENT_BUS_TIMER=name)
+        self.sampler_proc.terminate()
+        self.sampler_proc.wait(timeout=5)
         r = subprocess.run(["bash", str(REPO / "bin" / "install.sh"), "--board", str(self.root)], capture_output=True,
                            text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

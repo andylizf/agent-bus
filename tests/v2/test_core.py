@@ -1,9 +1,11 @@
 """Readers and confined file operations (design 2.1, 3.2): what a member can plant on the board is not followed,
 not trusted, and not acted on."""
 import json, os, stat, subprocess, sys, time, unittest
+from argparse import Namespace
+from unittest import mock
 
 from helpers import BusTest, LINUX, need_linux
-from agentbus import core
+from agentbus import cli, core
 
 
 def entry(user=None, **kw):
@@ -272,6 +274,16 @@ class Setup(BusTest):
                               "--no-auto-upgrade"], capture_output=True, text=True, env=env)
         self.assertEqual(off.returncode, 0, off.stdout + off.stderr)
         self.assertIn("auto-upgrade: off", off.stdout)
+
+    def test_install_preflight_failure_keeps_previous_build(self):
+        before = os.readlink(core.BIN())
+        args = Namespace(board=str(self.root), board_owner=None, src=str(__import__("helpers").REPO),
+                         prepare_sampler=True, print_host=False)
+        with mock.patch.object(cli, "require_sampler", side_effect=core.Refused("snapshot unavailable")), \
+             mock.patch.object(cli, "flip") as flip, self.assertRaisesRegex(core.Refused, "snapshot unavailable"):
+            cli.cmd_install(args)
+        flip.assert_not_called()
+        self.assertEqual(os.readlink(core.BIN()), before)
 
 
 if __name__ == "__main__":

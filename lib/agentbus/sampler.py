@@ -3,6 +3,8 @@
 import fcntl
 import json
 import os
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -13,9 +15,15 @@ from . import core
 
 MARGIN_MB = 2048
 DISPLAY_MAX_AGE_S = 30
+WATCHDOG_S = 100  # Allows the maximum 60 s retry delay and a sweep with three 8 s query timeouts.
 GPU_QUERY = ("--query-gpu=index,uuid,pci.bus_id,memory.used,memory.total,"
              "utilization.gpu,name,mig.mode.current")
 APPS_QUERY = "--query-compute-apps=gpu_uuid,pid,used_gpu_memory"
+
+
+def mono():
+    """Node-wide monotonic time, including across different Python builds."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
 def private_dir(path, *, create=False):
@@ -52,12 +60,46 @@ def read(max_age=DISPLAY_MAX_AGE_S):
                 return None
             sample = json.load(stream)
         if (sample["boot_id"] == core.boot_id() and
-                0 <= sample["started_mono"] <= sample["ended_mono"] <= time.monotonic() <=
+                0 <= sample["started_mono"] <= sample["ended_mono"] <= mono() <=
                 sample["ended_mono"] + max_age and isinstance(sample["gpus"], list)):
             return sample
     except (OSError, TypeError, ValueError, KeyError):
         pass
     return None
+
+
+def has_snapshot():
+    try:
+        return os.path.lexists(snapshot_dir() / "gpus.json")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def read_or_direct(max_age=DISPLAY_MAX_AGE_S):
+    """Use direct queries while a new installation is waiting for its first publication."""
+    sample = read(max_age)
+    if sample is not None or has_snapshot():
+        return sample
+    try:
+        sample = dict(capture(0), direct=True)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return read(max_age) if has_snapshot() else sample
+
+
+def decision_sample():
+    return read_or_direct(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) or {}
+
+
+def final_error(state, sample):
+    latest = read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0))
+    if sample and sample.get("direct") and latest is None and not has_snapshot():
+        latest = sample
+    if (latest or {}) != sample:
+        return "GPU sample changed during verification: waiting"
+    return qualifying(state, sample)[1]
 
 
 def _smi(*args):
@@ -94,7 +136,7 @@ def _minors():
 
 
 def capture(seq):
-    started = time.monotonic()
+    started = mono()
     boot = core.boot_id()
     gpus, by_bus, indices = {}, {}, set()
     for index, uuid, bus, used, total, util, model, mig in _csv(GPU_QUERY):
@@ -139,7 +181,7 @@ def capture(seq):
                    state="ok" if (gpu.pop("mig") == "Disabled" and
                    gpu["bus"] in covered and used is not None) else "unknown",
                    unattributed_mb=max(0, used - sum(p["mem"] or 0 for p in procs)) if used is not None else None)
-    return dict(seq=seq, boot_id=boot, started_mono=started, ended_mono=time.monotonic(),
+    return dict(seq=seq, boot_id=boot, started_mono=started, ended_mono=mono(),
                 source="nvidia-smi", pid=os.getpid(), start_ticks=core.proc_ticks(os.getpid()),
                 gpus=sorted(gpus.values(), key=lambda g: g["index"]))
 
@@ -162,6 +204,9 @@ def run(lock_fd=None):
     fd = _lock() if lock_fd is None else lock_fd
     if fd is None:
         return
+    notify = os.environ.get("NOTIFY_SOCKET")
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(WATCHDOG_S)
     try:
         period = core.env_num("AGENT_BUS_SAMPLE_S", 10.0)
         if not period > 0:
@@ -171,7 +216,7 @@ def run(lock_fd=None):
         seq = previous["seq"] if previous else 0
         delay = period
         while True:
-            started = time.monotonic()
+            started = mono()
             try:
                 try:
                     sample = capture(seq + 1)
@@ -181,15 +226,20 @@ def run(lock_fd=None):
                     print(f"bus sampler: {detail}", file=sys.stderr, flush=True)
                     delay = min(6 * period, delay * 2)
                     sample = dict(seq=seq + 1, boot_id=core.boot_id(), started_mono=started,
-                                  ended_mono=time.monotonic(), source="nvidia-smi", pid=os.getpid(),
+                                  ended_mono=mono(), source="nvidia-smi", pid=os.getpid(),
                                   start_ticks=core.proc_ticks(os.getpid()), gpus=[], failed=True)
                 core.write_private(str(snapshot_dir(create=True) / "gpus.json"), sample)
                 seq += 1
+                signal.alarm(WATCHDOG_S)
+                if notify:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sock:
+                        sock.sendto(b"WATCHDOG=1", "\0" + notify[1:] if notify.startswith("@") else notify)
             except OSError as e:
                 print(f"bus sampler: {e}", file=sys.stderr, flush=True)
                 delay = min(6 * period, delay * 2)
-            time.sleep(max(0, started + delay - time.monotonic()))
+            time.sleep(max(0, started + delay - mono()))
     finally:
+        signal.alarm(0)
         os.close(fd)
 
 
@@ -202,10 +252,36 @@ def start_fallback(bus):
         log = os.open(private_dir(local_dir()) / "sampler.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND |
                       os.O_NOFOLLOW, 0o600)
         try:
-            subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--lock-fd", str(fd)],
+            subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--guard-fd", str(fd)],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
         finally:
             os.close(log)
+    finally:
+        os.close(fd)
+
+
+def guard(bus, fd):
+    """Restart a detached writer after its progress alarm or any other unexpected exit."""
+    def stop(_signum, _frame):
+        raise SystemExit
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        while True:
+            child = subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--lock-fd", str(fd)], pass_fds=(fd,))
+            try:
+                deadline = mono() + WATCHDOG_S
+                while child.poll() is None:
+                    sample = read(float("inf"))
+                    if sample and sample["pid"] == child.pid:
+                        deadline = sample["ended_mono"] + WATCHDOG_S
+                    if mono() >= deadline:
+                        break
+                    time.sleep(min(1, WATCHDOG_S / 4))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+            time.sleep(2)
     finally:
         os.close(fd)
 
@@ -258,7 +334,7 @@ def diagnostics(indices, sample):
 
 
 def begin_check(state):
-    state.update(check_started_mono=time.monotonic(), check_boot_id=core.boot_id())
+    state.update(check_started_mono=mono(), check_boot_id=core.boot_id())
     state.pop("check_gpu_uuids", None)
 
 
@@ -270,7 +346,7 @@ def qualifying(state, sample=None):
         return {}, "GPU sample is from a different boot"
     if sample["started_mono"] <= state["check_started_mono"]:
         return {}, "waiting for a GPU sample started after the check"
-    age = time.monotonic() - sample["ended_mono"]
+    age = mono() - sample["ended_mono"]
     if not 0 <= age <= core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0):
         return {}, "GPU sample is stale"
     by_index = index(sample)
@@ -279,6 +355,7 @@ def qualifying(state, sample=None):
         return {}, f"GPUs {core.gpu_text(missing)} not identified in the sample"
     targets = {i: by_index[i] for i in state["gpus"]}
     uuids = {str(i): g["uuid"] for i, g in targets.items()}
+    # The first covering post-check snapshot establishes the board's index-to-UUID mapping.
     if state.setdefault("check_gpu_uuids", uuids) != uuids:
         return {}, "GPU UUIDs changed during the check"
     unknown = [i for i, g in targets.items() if g["state"] != "ok"]

@@ -41,7 +41,7 @@ class RealGPU(BusTest):
         log = self.state(d["id"])["log"]
         wait_for(lambda: "ctx" in open(log).read(), 60, what="the CUDA context")
         cg = self.state(d["id"])["units"]["cgroup_path"]
-        target = sampler.index(self.wait_sample(time.monotonic(), timeout=30))
+        target = sampler.index(self.wait_sample(sampler.mono(), timeout=30))
         clear, mine, other, err = runner.gpu_release_check(d["id"], [g], targets=target)
         self.assertIsNone(err)
         self.assertFalse(clear)

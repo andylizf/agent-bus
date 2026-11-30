@@ -52,7 +52,7 @@ def lab_user(user):
 
 
 def gpu_view():
-    sample = sampler.read()
+    sample = sampler.read_or_direct()
     models, gpus = set(), []
     for gpu in (sample or {}).get("gpus", []):
         models.add((gpu["model"].removeprefix("NVIDIA ").split() or ["GPU"])[0])

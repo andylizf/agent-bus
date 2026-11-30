@@ -356,7 +356,7 @@ class Collect(BusTest):
         spec = json.loads(self.gpus_file.read_text())
         spec["apps"][0]["mem"] = 16384
         self.gpus_file.write_text(json.dumps(spec))
-        self.wait_sample(time.monotonic())
+        self.wait_sample(page.sampler.mono())
         data = page.collect(core.load_conf())
         self.assertEqual(list(data["gpus"][1]["users"].values()), [16384])
         self.assertEqual(data["usage"][1], [(now - 180, 25), (now - 60, 75)])
@@ -368,7 +368,7 @@ class Collect(BusTest):
         spec = json.loads(self.gpus_file.read_text())
         spec["apps"][0].update(mem=2876, type="G")
         self.gpus_file.write_text(json.dumps(spec))
-        self.wait_sample(time.monotonic())
+        self.wait_sample(page.sampler.mono())
         data = page.collect(core.load_conf())
         self.assertEqual(list(data["gpus"][2]["users"].values()), [2876])
         self.assertEqual(data["notices"], [])

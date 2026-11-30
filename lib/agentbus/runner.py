@@ -507,7 +507,7 @@ def gpu_release_check(rid, gpus, confirmed=(), *, targets=None):
     gpu_release_check.held = {}
     gpu_release_check.identities = {}
     if targets is None:  # bus reconcile uses the latest display-age sample to list candidates
-        targets = sampler.index(sampler.read())
+        targets = sampler.index(sampler.read_or_direct())
     if any(g not in targets or targets[g]["state"] != "ok" for g in gpus):
         return False, [], [], "GPU sample unavailable or incomplete"
     attr = other_runs_attribution(rid)
@@ -1192,7 +1192,7 @@ class Supervisor:
         if gone:
             entries = board.entries() if board is not None and board.ok else None
             self.prepare_gpu_check(entries)
-            self.gpu_decision_sample = sampler.read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) or {}
+            self.gpu_decision_sample = sampler.decision_sample()
             targets, err = sampler.qualifying(s, self.gpu_decision_sample)
             clear, mine, other = False, [], []
             if not err:
@@ -1227,7 +1227,7 @@ class Supervisor:
         else:
             s.pop("gpu_diagnostics", None)
         if gone and not err:
-            _, err = sampler.qualifying(s, self.gpu_decision_sample)
+            err = sampler.final_error(s, self.gpu_decision_sample)
         if alive_unres and not err:
             clear = False                   # alive anywhere, on a GPU now or not: the run is not released
             if not mine:
@@ -1582,7 +1582,7 @@ class Supervisor:
                 if waiting:
                     self.hold_main_cleanup(waiting)
                     return
-            _, expired = sampler.qualifying(s, self.gpu_decision_sample)
+            expired = sampler.final_error(s, self.gpu_decision_sample)
             if expired:
                 self.hold_main_cleanup(expired)
                 return
@@ -1632,11 +1632,12 @@ class Supervisor:
     def try_handoff(self, board, entries):
         s = self.s
         self.prepare_gpu_check(entries)
-        sample = sampler.read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) or {}
+        sample = sampler.decision_sample()
         s["handoff_waits"] = handoff_waits(entries, s, sample)
         if s["handoff_waits"]:
             return
         s["handoff_starting"] = True
+        s["main_pin_required"] = True
         self.save()          # a supervisor restarting here checks the unit before attempting a launch
         board.recheck()
         latest = handoff_entries(board) if board.ok and not board.pending else None
@@ -1645,6 +1646,10 @@ class Supervisor:
         else:
             self.prepare_gpu_check(latest)
             s["handoff_waits"] = handoff_waits(latest, s, sample)
+            if not s["handoff_waits"]:
+                changed = sampler.final_error(s, sample)
+                if changed:
+                    s["handoff_waits"] = [changed]
         if s["handoff_waits"]:
             s.pop("handoff_starting", None)
             return
@@ -1838,7 +1843,7 @@ class Supervisor:
     def sample(self):
         """Every SAMPLE_EVERY passes: the GPUs' utilization, kept privately; under 5% for 30 min marks idle backfill."""
         s = self.s
-        rows = sampler.index(sampler.read())
+        rows = sampler.index(sampler.read_or_direct())
         if any(g not in rows or rows[g]["state"] != "ok" for g in s["gpus"]):
             return
         util = {g: rows[g]["util"] for g in s["gpus"]}

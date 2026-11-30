@@ -21,11 +21,10 @@ done
 [ -f "$board/config" ] || { echo "$board is not a v2 board (no config); setup-board.sh creates one"; exit 2; }
 py=/usr/bin/python3
 [ -x "$py" ] || py=$(command -v python3)
-fqdn=$("$py" -IB "$src/bin/bus" _install --src "$src" --board "$board" --board-owner "$owner" --print-host)
+fqdn=$("$py" -IB "$src/bin/bus" _install --src "$src" --board "$board" --board-owner "$owner" --print-host --prepare-sampler)
 bin=${AGENT_BUS_BIN:-$HOME/.local/bin/bus}
 host=${fqdn%%.*}
 echo "installed $(readlink "$bin") as $bin; board pinned in ${AGENT_BUS_CONFIG:-$HOME/.config/agent-bus}/board.conf"
-"$py" -IB "$bin" sampler --install-service
 if [ -n "$timer" ]; then
   name=${AGENT_BUS_TIMER:-bus-adopt}
   U=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user

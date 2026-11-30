@@ -54,6 +54,7 @@ class LeaderExit(unittest.TestCase):
         self.patch(runner, "close_admission")
         self.trace = self.patch(runner.Supervisor, "track_escaped")
         self.gpu = self.patch(runner, "gpu_release_check", return_value=(True, [], [], None))
+        self.patch(runner.sampler, "read", return_value={"gpus": [], "seq": 1})
         self.patch(runner.sampler, "qualifying", return_value=({}, None))
         self.clock = self.patch(runner.time, "monotonic", return_value=100)
 

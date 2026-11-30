@@ -139,7 +139,8 @@ class BusTest(unittest.TestCase):
                  [dict(uuid=f"GPU-{g}", pid=p, type="G") for g, p in graphics])))
         tmp.replace(self.gpus_file)
         if hasattr(self, "sampler_proc") and not (fail or pids_fail):
-            self.wait_sample(time.monotonic())
+            from agentbus import sampler
+            self.wait_sample(sampler.mono())
 
     def handoff_waits(self, entries, state):
         from agentbus import core, runner, sampler

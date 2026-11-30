@@ -1,7 +1,9 @@
 """Shared GPU snapshots and the release/handoff freshness contract."""
 
 import json
+import multiprocessing
 import os
+import signal
 import time
 from pathlib import Path
 from unittest import mock
@@ -49,7 +51,7 @@ class SharedSampler(BusTest):
         self.assertIsNone(sampler.qualifying(state, sample)[1])
         for invalid, reason in (
             (dict(sample, boot_id="different"), "different boot"),
-            (dict(sample, ended_mono=time.monotonic() - 31), "stale"),
+            (dict(sample, ended_mono=sampler.mono() - 31), "stale"),
             (dict(sample, gpus=sample["gpus"][:1]), "not identified"),
             (dict(sample, gpus=[dict(sample["gpus"][0], uuid="GPU-replaced"), *sample["gpus"][1:]]), "UUIDs changed"),
         ):
@@ -59,7 +61,7 @@ class SharedSampler(BusTest):
             with self.subTest(mig=mig):
                 spec["gpus"][0]["mig"] = mig
                 self.gpus_file.write_text(json.dumps(spec))
-                invalid = self.wait_sample(time.monotonic())
+                invalid = self.wait_sample(sampler.mono())
                 self.assertIn("state unknown", sampler.qualifying(state, invalid)[1])
 
     def test_check_survives_restart_and_restarts_after_last_entry_leaves(self):
@@ -91,6 +93,83 @@ class SharedSampler(BusTest):
         self.assertEqual(sup.s["state"], "waiting-handoff")
         self.assertIn("late-entry", sup.s["handoff_waits"][0])
 
+    def test_replaced_sample_during_final_board_read_keeps_handoff_waiting(self):
+        sup = runner.Supervisor(f"{core.USER}-x-sampler")
+        sup.s = dict(id=sup.rid, gpus=[0], state="waiting-handoff")
+        sup.prepare_gpu_check([])
+        first = self.wait_sample(sup.s["check_started_mono"])
+        replacement = dict(first, seq=first["seq"] + 1, failed=True)
+        with core.Board(str(self.root)) as board, mock.patch.object(sampler, "read", side_effect=[first, replacement]), \
+             mock.patch.object(sup, "start_main") as launch:
+            sup.try_handoff(board, [])
+            launch.assert_not_called()
+        self.assertIn("sample changed", sup.s["handoff_waits"][0])
+
+    def test_replaced_sample_during_release_verification_keeps_claim(self):
+        sup = runner.Supervisor(f"{core.USER}-x-sampler")
+        sup.s = dict(id=sup.rid, gpus=[0], state="stopping", mode="fallback")
+        sup.prepare_gpu_check([])
+        first = self.wait_sample(sup.s["check_started_mono"])
+        busy = dict(first["gpus"][0], unattributed_mb=2049)
+        replacement = dict(first, seq=first["seq"] + 1, gpus=[busy])
+        with mock.patch.object(sup, "group_state", return_value="gone"), \
+             mock.patch.object(sampler, "read", side_effect=[first, replacement]):
+            released, remains = sup.verify()
+        self.assertFalse(released)
+        self.assertIn("sample changed", remains[0])
+        self.assertEqual(sup.s["state"], "stopping")
+
+    def test_direct_reads_only_before_first_publication(self):
+        sample = self.wait_sample()
+        path = self.snapshot_path()
+        self.sampler_proc.terminate()
+        self.sampler_proc.wait(timeout=5)
+        path.unlink()
+        with mock.patch.object(sampler, "capture", return_value=sample) as capture:
+            self.assertTrue(sampler.read_or_direct()["direct"])
+            core.write_private(str(path), dict(sample, ended_mono=sampler.mono() - 31))
+            self.assertIsNone(sampler.read_or_direct())
+            capture.assert_called_once_with(0)
+
+    def test_progress_alarm_releases_a_wedged_writer_lock(self):
+        def wedge(_seq):
+            time.sleep(30)
+
+        path = str(self.tmp / "wedged")
+        with mock.patch.dict(os.environ, AGENT_BUS_SAMPLE_DIR=path), \
+             mock.patch.object(sampler, "WATCHDOG_S", 1), mock.patch.object(sampler, "capture", side_effect=wedge):
+            worker = multiprocessing.get_context("fork").Process(target=sampler.run)
+            worker.start()
+            try:
+                worker.join(timeout=5)
+                self.assertEqual(worker.exitcode, -signal.SIGALRM)
+                fd = sampler._lock()
+                self.assertIsNotNone(fd)
+                os.close(fd)
+            finally:
+                if worker.is_alive():
+                    worker.kill()
+                worker.join(timeout=5)
+
+    def test_fallback_guard_restarts_a_stalled_writer(self):
+        path = str(self.tmp / "guard")
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.dict(os.environ, AGENT_BUS_SAMPLE_DIR=path), \
+             mock.patch.object(sampler, "WATCHDOG_S", 2):
+            fd = sampler._lock()
+            guard = multiprocessing.get_context("fork").Process(target=sampler.guard, args=(self.entry_point(), fd))
+            guard.start()
+            os.close(fd)
+            try:
+                first = self.wait_sample()
+                os.kill(first["pid"], signal.SIGSTOP)
+                latest = self.wait_sample(sampler.mono() + 0.1)
+                self.assertNotEqual(latest["pid"], first["pid"])
+            finally:
+                guard.terminate()
+                guard.join(timeout=5)
+                self.assertFalse(guard.is_alive())
+
     def test_margin_and_reader_paths_share_the_same_rules(self):
         state = dict(id=f"{core.USER}-x-sampler", gpus=[0, 1])
         sampler.begin_check(state)
@@ -112,14 +191,14 @@ class SharedSampler(BusTest):
 
     def test_sampler_failure_invalidates_previous_sample_and_stale_readers_fail_closed(self):
         self.set_gpus(fail=True)
-        sample = self.wait_sample(time.monotonic())
+        sample = self.wait_sample(sampler.mono())
         self.assertTrue(sample["failed"])
         state = dict(id=f"{core.USER}-x-sampler", gpus=[0])
         self.assertFalse(runner.gpu_release_check(state["id"], state["gpus"])[0])
         self.assertTrue(runner.handoff_waits([], state, sample))
         self.sampler_proc.terminate()
         self.sampler_proc.wait(timeout=5)
-        with mock.patch.object(sampler.time, "monotonic", return_value=sample["ended_mono"] + 31):
+        with mock.patch.object(sampler, "mono", return_value=sample["ended_mono"] + 31):
             self.assertIsNone(sampler.read())
             data = page.collect(core.load_conf(), history=False)
             self.assertTrue(all(not g["available"] for g in data["gpus"]))

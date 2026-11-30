@@ -95,6 +95,7 @@ def main():
             for selector in ("test_sampler.", "test_graphics_apps.", "test_rework3.HandoffRecovery.",
                              "test_rework3.PartialHold.", "test_rework6.FailedScanPublishesAllGpus.",
                              "test_rework6.IdentitiesEndToEnd.", "test_runs.Fallback.",
+                             "test_core.Setup.test_install_preflight_failure_keeps_previous_build",
                              "test_rework7.EscapeIdentity.", "test_rework7.PartialReleaseRecomputed.",
                              "test_leader_exit.LeaderExit.test_unresolved_process_clears",
                              "test_rework2.ConservativeRelease.test_process_of_another_live_run",

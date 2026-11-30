@@ -169,16 +169,19 @@ in. Rolling back from a build that does not start uses the previous build's own 
 
 ### Shared GPU sampler
 
-On the board host, start the sampler from the new checkout with `bin/bus sampler --install-service`. It runs
-one driver sweep per user every 10 seconds and writes a private node-local snapshot. Check the sampler in
-`bin/bus doctor` before switching readers. Upgrade the supervisors, restart the private page, and switch the public
-feed collector, in that order. During rollback, return the supervisors, private page, and public feed to the
+The sampler runs one driver sweep per user every 10 seconds and writes a private node-local snapshot.
+`install.sh` and automatic upgrades start it and verify a fresh snapshot covering the board's GPUs before
+switching readers. Automatic upgrades check it again after takeover. For a manual build switch, start it with
+`bin/bus sampler --install-service` from the candidate checkout. During rollback, return the supervisors, private page, and public feed to the
 previous build with direct GPU queries. Stop `agent-bus-sampler.service` once every reader is on that build.
 
 Without a user manager, the installer starts a detached sampler. A foreground fallback supervisor can also start
 the singleton on the node. The runtime snapshot is normally in `$XDG_RUNTIME_DIR/agent-bus/gpus.json`
 (also reached via `/run/user/$UID` over SSH). Without that directory it lives in the user's private
-`/tmp/agent-bus-$UID` directory. Missing or stale samples keep GPU release and handoff checks waiting.
+`/tmp/agent-bus-$UID` directory. Readers query the driver directly until the first publication. A failed or stale
+publication keeps GPU release and handoff checks waiting. The first covering snapshot taken after a check begins
+pins the mapping from board indices to GPU UUIDs for that check. The sampler watchdog restarts a writer that
+stops publishing.
 Fallback supervisors stay on their launch build until their jobs end. Keep the detached sampler running
 until those supervisors exit and the page and feed are back on direct queries.
 
