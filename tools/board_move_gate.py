@@ -168,7 +168,7 @@ class Gate(unittest.TestCase):
         try:
             for client in self.clients:
                 if "info" in client:
-                    self.wait_for(lambda: self.state(client).get("state") == "ended", "fixture job ending normally")
+                    self.wait_for(lambda: self.state(client).get("state") == "ended", "fixture job ending")
                     info = client["info"]
                     units = self.state(client)["units"]
                     for name in (info["main_unit"], units["sup"], info["slice"]):
@@ -179,7 +179,66 @@ class Gate(unittest.TestCase):
                 with core.Board(str(self.archive)) as board:
                     for name, mode in move.owned_json(board, move.SEAL, core.MOVE_LIMIT).items():
                         move.directory_mode(board, name.split("/"), mode)
-        report("cleanup: fixture jobs exited naturally and their units are inactive")
+        report("cleanup: fixture jobs ended and their units are inactive")
+
+    def probe_live_supervisor(self):
+        client = self.install("live")
+        self.start(client)
+        info = client["info"]
+        rid = info["id"]
+        source_pid = self.state(client)["supervisor"]["pid"]
+        source_entry = json.loads((self.old / "agents" / f"{rid}.json").read_bytes())
+        self.assertTrue(move.capable(source_entry), source_entry)
+        self.assertEqual(source_entry["class"], "backfill")
+        report(f"live source: {rid} generation={info['run']} build={client['label']} "
+               f"move_protocol={source_entry['move_protocol']} main_pid={client['original_job'][0]}")
+
+        with patch.dict(os.environ, self.env, clear=True):
+            try:
+                move.command(str(self.old), str(self.new))
+            except core.Refused as err:
+                self.assertIn("runs (including unknown occupancy)", str(err))
+                self.assertIn(rid, str(err))
+                self.assertFalse(self.new.exists())
+                report("operator refused the live run; forcing cutover on the private fixture")
+                budget = bookings.cutover_budget
+                with patch.object(move, "require_empty", side_effect=lambda board: budget(board, [], core.now())):
+                    move.command(str(self.old), str(self.new))
+        cutover_ns = time.monotonic_ns()
+
+        view = json.loads(self.command(client["bus"], "ls", "--json", env=client["env"]))
+        self.assertEqual(view["board"], dict(path=str(self.new), identity="ok"))
+        conf = Path(client["env"]["AGENT_BUS_CONFIG"], "board.conf")
+        self.assertEqual(core.load_conf(str(conf))["path"], str(self.new))
+        completed = cutover_ns
+        republished = False
+        entry = self.new / "agents" / f"{rid}.json"
+        heartbeat = self.new / "agents" / ".heartbeat" / rid
+
+        def next_pass():
+            state = self.state(client)
+            supervisor = state.get("supervisor") or {}
+            return state if supervisor.get("completed_ns", 0) > completed else None
+
+        for n in range(1, 4):
+            state = self.wait_for(next_pass, f"completed supervisor pass {n}")
+            completed = state["supervisor"]["completed_ns"]
+            self.assertEqual(state["supervisor"]["pid"], source_pid)
+            self.assertEqual(self.identity(client), client["original_job"])
+            republished |= self.healthy(client, self.new) is not None
+            elapsed = (completed - cutover_ns) / 1e9
+            report(f"pass {n} at +{elapsed:.2f}s: CLI pin={self.new} supervisor pin={state['board']['path']} "
+                   f"identity_alarm={bool(state.get('identity_alarm'))} main_pid={client['original_job'][0]} "
+                   f"destination entry={entry.is_file()} heartbeat={heartbeat.is_file()} republished={republished}")
+
+        release = json.loads(self.command(client["bus"], "release", rid, "--run", info["run"], "--wait", "20",
+                                          "--json", env=client["env"]))
+        self.assertEqual(release, dict(id=rid, state="ended", released=True, remains=[]))
+        with core.Board(str(self.new)) as board:
+            archived = any(e.get("run") == info["run"] and move.end_record(e) for e, _ in move.archive_entries(board))
+        report(f"owner release: {json.dumps(release, sort_keys=True)} destination end record={archived}")
+        self.assertTrue(republished, f"{client['label']} did not republish the run and heartbeat in three passes")
+        self.assertTrue(archived, "release did not archive the run on the destination board")
 
     def runTest(self):
         self.assertTrue(runner.user_manager_ok(), "the gate needs a working systemd user manager")
@@ -204,6 +263,10 @@ class Gate(unittest.TestCase):
             report(f"start: {core.HOST}, source fsid {old.fsid}, target filesystem {os.statvfs(self.workspace).f_fsid}, "
                    f"previous {self.args.previous}")
         self.addCleanup(self.clean)
+        if self.args.probe_live_supervisor:
+            self.env["AGENT_BUS_PASS_S"] = "5"
+            self.probe_live_supervisor()
+            return
         early = self.install("early")
         late = self.install("late")
         self.start(early)
@@ -295,6 +358,8 @@ def main():
     parser.add_argument("--previous", type=Path, required=True, help="source tree of the pre-move build")
     parser.add_argument("--source-parent", type=Path, help="parent for a private source directory, for example GPFS")
     parser.add_argument("--destination-parent", type=Path, help="parent for a private destination directory, for example XFS")
+    parser.add_argument("--probe-live-supervisor", action="store_true",
+                        help="check whether a supervisor from --previous follows a move while its job runs")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("requires Linux and a working systemd user manager")
