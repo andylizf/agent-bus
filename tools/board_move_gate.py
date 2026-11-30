@@ -181,7 +181,7 @@ class Gate(unittest.TestCase):
                         move.directory_mode(board, name.split("/"), mode)
         report("cleanup: fixture jobs ended and their units are inactive")
 
-    def probe_live_supervisor(self):
+    def check_live_move(self):
         client = self.install("live")
         self.start(client)
         info = client["info"]
@@ -193,25 +193,26 @@ class Gate(unittest.TestCase):
         report(f"live source: {rid} generation={info['run']} build={client['label']} "
                f"move_protocol={source_entry['move_protocol']} main_pid={client['original_job'][0]}")
 
-        with patch.dict(os.environ, self.env, clear=True):
-            try:
-                move.command(str(self.old), str(self.new))
-            except core.Refused as err:
-                self.assertIn("runs (including unknown occupancy)", str(err))
-                self.assertIn(rid, str(err))
-                self.assertFalse(self.new.exists())
-                report("operator refused the live run; forcing cutover on the private fixture")
-                budget = bookings.cutover_budget
-                with patch.object(move, "require_empty", side_effect=lambda board: budget(board, [], core.now())):
-                    move.command(str(self.old), str(self.new))
+        operator = ROOT / "bin" / "bus"
+        refusal = self.command(operator, "move-board", self.old, self.new, env=self.env, expected=1)
+        self.assertIn("cutover requires an empty board", refusal)
+        self.assertIn(rid, refusal)
+        self.assertFalse(self.new.exists())
+        output = self.command(operator, "move-board", "--allow-live-runs", self.old, self.new, env=self.env)
         cutover_ns = time.monotonic_ns()
+        warning, summary = output.splitlines()
+        self.assertIn(f"{rid} (owner {core.USER}, GPUs 0, started {source_entry['started']} Unix seconds)", warning)
+        self.assertIn("keeps running; invisible on the new board until it ends; owner release works privately", warning)
+        self.assertIn(f"board active at {self.new}", summary)
+        report(warning)
+        report(summary)
 
         view = json.loads(self.command(client["bus"], "ls", "--json", env=client["env"]))
         self.assertEqual(view["board"], dict(path=str(self.new), identity="ok"))
+        self.assertEqual(view["entries"], [])
         conf = Path(client["env"]["AGENT_BUS_CONFIG"], "board.conf")
         self.assertEqual(core.load_conf(str(conf))["path"], str(self.new))
         completed = cutover_ns
-        republished = False
         entry = self.new / "agents" / f"{rid}.json"
         heartbeat = self.new / "agents" / ".heartbeat" / rid
 
@@ -225,11 +226,16 @@ class Gate(unittest.TestCase):
             completed = state["supervisor"]["completed_ns"]
             self.assertEqual(state["supervisor"]["pid"], source_pid)
             self.assertEqual(self.identity(client), client["original_job"])
-            republished |= self.healthy(client, self.new) is not None
+            self.assertEqual(state["board"]["path"], str(self.old))
+            self.assertTrue(state.get("identity_alarm"))
+            identity_notices = [notice for notice in state["notices"] if notice["event"] == "board-identity-changed"]
+            self.assertEqual(len(identity_notices), 1)
+            self.assertFalse(entry.exists())
+            self.assertFalse(heartbeat.exists())
             elapsed = (completed - cutover_ns) / 1e9
             report(f"pass {n} at +{elapsed:.2f}s: CLI pin={self.new} supervisor pin={state['board']['path']} "
-                   f"identity_alarm={bool(state.get('identity_alarm'))} main_pid={client['original_job'][0]} "
-                   f"destination entry={entry.is_file()} heartbeat={heartbeat.is_file()} republished={republished}")
+                   f"identity notices={len(identity_notices)} main_pid={client['original_job'][0]} "
+                   f"destination entry={entry.is_file()} heartbeat={heartbeat.is_file()}")
 
         release = json.loads(self.command(client["bus"], "release", rid, "--run", info["run"], "--wait", "20",
                                           "--json", env=client["env"]))
@@ -237,8 +243,7 @@ class Gate(unittest.TestCase):
         with core.Board(str(self.new)) as board:
             archived = any(e.get("run") == info["run"] and move.end_record(e) for e, _ in move.archive_entries(board))
         report(f"owner release: {json.dumps(release, sort_keys=True)} destination end record={archived}")
-        self.assertTrue(republished, f"{client['label']} did not republish the run and heartbeat in three passes")
-        self.assertTrue(archived, "release did not archive the run on the destination board")
+        self.assertFalse(archived)
 
     def runTest(self):
         self.assertTrue(runner.user_manager_ok(), "the gate needs a working systemd user manager")
@@ -263,9 +268,9 @@ class Gate(unittest.TestCase):
             report(f"start: {core.HOST}, source fsid {old.fsid}, target filesystem {os.statvfs(self.workspace).f_fsid}, "
                    f"previous {self.args.previous}")
         self.addCleanup(self.clean)
-        if self.args.probe_live_supervisor:
+        if self.args.allow_live_runs:
             self.env["AGENT_BUS_PASS_S"] = "5"
-            self.probe_live_supervisor()
+            self.check_live_move()
             return
         early = self.install("early")
         late = self.install("late")
@@ -358,8 +363,8 @@ def main():
     parser.add_argument("--previous", type=Path, required=True, help="source tree of the pre-move build")
     parser.add_argument("--source-parent", type=Path, help="parent for a private source directory, for example GPFS")
     parser.add_argument("--destination-parent", type=Path, help="parent for a private destination directory, for example XFS")
-    parser.add_argument("--probe-live-supervisor", action="store_true",
-                        help="check whether a supervisor from --previous follows a move while its job runs")
+    parser.add_argument("--allow-live-runs", action="store_true",
+                        help="move during a run from --previous and verify that the owner can release it privately")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("requires Linux and a working systemd user manager")

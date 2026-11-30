@@ -614,7 +614,7 @@ def cmd_install(a):
 
 
 def cmd_move_board(a):
-    move.command(a.old, a.new)
+    move.command(a.old, a.new, allow_live_runs=a.allow_live_runs)
 
 
 def cmd_adopt(a):
@@ -773,7 +773,9 @@ def parser():
     s.add_argument("--board", required=True)
     s.add_argument("--board-owner")
     s.add_argument("--print-host", action="store_true")
-    s = p("move-board", cmd_move_board, "archive an empty board and create its replacement")
+    s = p("move-board", cmd_move_board, "archive a board and create its replacement")
+    s.add_argument("--allow-live-runs", action="store_true",
+                   help="allow confirmed move-capable live runs that will be invisible on the new board")
     s.add_argument("old")
     s.add_argument("new")
     s = p("page", None, "serve the read-only board page")

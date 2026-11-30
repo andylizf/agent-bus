@@ -282,8 +282,16 @@ NEW=/scratch/agent-bus-v2
 bus move-board "$OLD" "$NEW"
 ```
 
-The command lists blockers and leaves the source active. Retry when there are zero runs, zero pending or
-standing bookings, and zero open objection windows. Each run inbox needs its own archived end record.
+The command lists blockers and leaves the source active. By default, wait for zero runs, zero pending or
+standing bookings, and zero open objection windows.
+
+To move while confirmed move-capable runs are still active, use `bus move-board --allow-live-runs "$OLD" "$NEW"`.
+Before switching, the command lists each live run's ID, owner, GPUs and start time. Its job keeps running and
+the owner can still release it privately. Its entry is absent from the new board, and a new non-exclusive run
+can launch on the same GPUs. The flag still blocks on unknown run occupancy, non-capable builds, pending or
+standing bookings, and open objection windows.
+
+An inbox needs its run's archived end record unless the command lists that run as allowed to keep running.
 The owner can use `bus gc --mine` when the same run's private state confirms it ended or the launch was
 interrupted before admission. GC checks the inbox or its matching preparation state and waits at least two
 minutes. It closes private admission and verifies that no exec client, launcher or run unit remains before
@@ -306,7 +314,7 @@ own end, including bookings that lapsed after a no-show. The new board starts a 
 The new page starts with no Agent Bus entries or bookings and continues to show live GPU telemetry.
 
 Before cutover, the source remains active. After an interruption, rerun the same command with the same paths.
-To move again after cutover, wait for an empty window and use a fresh destination, keeping the original archive.
+To move again after cutover, use a fresh destination and keep the original archive.
 Let confirmed clients re-pin before a second move. An installation two moves behind needs to install at the
 current path. Use GPFS only if all authors can access the destination.
 
@@ -324,7 +332,7 @@ current path. Use GPFS only if all authors can access the destination.
 | `bus gc --mine` | your runs no supervisor holds, and your entries whose run has ended |
 | `bus reconcile <id> [--confirm <pid>...] [--cancel-exec <exec-id>]` | list or confirm processes a release cannot attribute to the run; clear an admitted `bus exec` whose client is gone and whose launcher cannot be identified, named by the `exec-unidentified` event |
 | `bus doctor`, `bus upgrade --build <dir>`, `bus adopt --all`, `bus stop-hook` | install checks, updates, adoption, the Claude Code stop hook |
-| `bus move-board <old> <new>` | archive an empty board and create its replacement, as the board owner |
+| `bus move-board [--allow-live-runs] <old> <new>` | archive a board and create its replacement, as the board owner |
 | `bus page [--port 8300]` | a read-only page of the board, served on 127.0.0.1 from your own install |
 
 ### B300 board on the web

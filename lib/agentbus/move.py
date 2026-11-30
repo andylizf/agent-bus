@@ -1,4 +1,4 @@
-"""Archive an empty board and let confirmed clients follow its owner's move record."""
+"""Archive a board and let confirmed clients follow its owner's move record."""
 import fcntl
 import os
 import re
@@ -170,9 +170,9 @@ def abandoned_end(rid, reason, ended):
     return end
 
 
-def publishers(board, entries, receipts, t):
+def publishers(board, entries, receipts, t, *, allow_live_runs):
     """Pair a run heartbeat with its entry. A newer legacy entry or heartbeat supersedes an earlier claim."""
-    authors, versions, archived = set(), {}, set()
+    authors, versions, archived, live = set(), {}, set(), {}
 
     def observe(user, when, build=None, is_capable=False):
         if when >= t - PUBLISHER_LOOKBACK_S:
@@ -187,7 +187,10 @@ def publishers(board, entries, receipts, t):
         hb = core.read_file(heartbeat, e["id"], 4096) if heartbeat is not None else None
         if hb and core.owner_name(hb[1].st_uid) == e["user"] and not hb[1].st_mode & 0o022:
             build = hb[0].decode("utf-8", "replace").strip() or "unknown"
-            observe(e["user"], hb[1].st_ctime, build, capable(e) and build == e.get("build"))
+            confirmed = capable(e) and build == e.get("build")
+            observe(e["user"], hb[1].st_ctime, build, confirmed)
+            if allow_live_runs and confirmed and e["state"] != "ended" and e["occupancy"] == "live":
+                live[e["user"], e["id"]] = e
 
     for e, st in archive_entries(board):
         if end_record(e):
@@ -222,14 +225,14 @@ def publishers(board, entries, receipts, t):
             continue
         for m in board.messages(box):
             observe(m["sender"], m["_ctime"], "unreported")
-        if run_inbox(user, box) and (user, box) not in archived:
+        if run_inbox(user, box) and (user, box) not in archived and (user, box) not in live:
             unaccounted.append(f"{box} ({user})")
     missing = [f"{user} ({versions.get(user, (0, 'unknown', False))[1]})" for user in sorted(authors)
                if not versions.get(user, (0, "", False))[2]]
-    return missing, unaccounted
+    return missing, unaccounted, live
 
 
-def require_empty(board):
+def check_cutover(board, *, allow_live_runs=False):
     from . import bookings
 
     t = core.now()
@@ -238,7 +241,7 @@ def require_empty(board):
     # The board owner's existing observations may only push a live objection deadline later.
     seen = (core.read_private(bookings.seen_file(board)) or {}).get("slots", {})
     rows = bookings.evaluate(board, t, entries=entries, receipts=receipts, seen=seen, record=False)
-    missing, unaccounted = publishers(board, entries, receipts, t)
+    missing, unaccounted, live = publishers(board, entries, receipts, t, allow_live_runs=allow_live_runs)
     times = bookings.sequence_times(receipts, seen)
     open_windows = []
     for r in rows:
@@ -250,7 +253,8 @@ def require_empty(board):
             if t < close + delay:
                 open_windows.append(r["id"])
     reasons = [
-        ("runs (including unknown occupancy)", [f"{e['id']} ({e['user']})" for e in entries if e["state"] != "ended"]),
+        ("runs (including unknown occupancy)", [f"{e['id']} ({e['user']})" for e in entries
+                                                if e["state"] != "ended" and (e["user"], e["id"]) not in live]),
         ("run inbox without an end record", unaccounted),
         ("pending or standing bookings", [r["id"] for r in rows
                                            if r["state"] == "pending" or r["state"] == "standing" and r["end"] > t]),
@@ -261,8 +265,9 @@ def require_empty(board):
     ]
     blockers = [reason + ": " + ", ".join(records) for reason, records in reasons if records]
     if blockers:
-        raise Refused("cutover requires an empty board\n" + "\n".join(blockers))
-    return bookings.cutover_budget(board, rows, t)
+        message = "cutover blocked" if allow_live_runs else "cutover requires an empty board"
+        raise Refused(message + "\n" + "\n".join(blockers))
+    return bookings.cutover_budget(board, rows, t), sorted(live.values(), key=lambda e: e["id"])
 
 
 def write_dirs(old):
@@ -366,7 +371,7 @@ def activate(old, new, source, *, recover=False):
         core.unlink_own(new.fd, core.MOVE_PENDING)
 
 
-def cutover(old, new_path):
+def cutover(old, new_path, *, allow_live_runs=False):
     require_owner(old)
     if old.host != core.HOST or old.pending:
         raise Refused("use an active source board on this host")
@@ -378,14 +383,14 @@ def cutover(old, new_path):
     switched = False
     parent = core.walk(os.path.dirname(old.path))
     try:
-        require_empty(old)
+        check_cutover(old, allow_live_runs=allow_live_runs)
         if not modes:
             modes = {"/".join(parts): mode for parts in write_dirs(old)
                      if (mode := directory_mode(old, parts)) is not None}
             core.publish(old.fd, SEAL, core.dumps(modes))
         for part, mode in modes.items():
             directory_mode(old, part.split("/"), mode & ~0o222)
-        budget = require_empty(old)
+        budget, live = check_cutover(old, allow_live_runs=allow_live_runs)
         target = prepare(old, new_path)
         with core.Board(new_path, (target["inode"], target["fsid"])).lease(exclusive=True) as new:
             require_owner(new)
@@ -400,6 +405,10 @@ def cutover(old, new_path):
                 raise Refused("could not verify the destination's budget record")
             if not old.recheck() or not new.recheck():
                 raise Refused("a board path changed during the move")
+            for entry in live:
+                print(f"{entry['id']} (owner {entry['user']}, GPUs {core.gpu_text(sorted(entry['gpus']))}, "
+                      f"started {entry['started']} Unix seconds): keeps running; invisible on the new board until it ends; "
+                      "owner release works privately", flush=True)
             core.replace(old.fd, RECORD, core.dumps(dict(target, host=old.host)))
             os.rename(os.path.basename(old.path), os.path.basename(archive), src_dir_fd=parent, dst_dir_fd=parent)
             switched = True
@@ -418,7 +427,7 @@ def cutover(old, new_path):
     return archive
 
 
-def command(old_path, new_path):
+def command(old_path, new_path, *, allow_live_runs=False):
     from . import auto_upgrade
     if auto_upgrade.read_state().get("pending"):
         raise Refused("the installed upgrade is awaiting confirmation")
@@ -430,7 +439,7 @@ def command(old_path, new_path):
     try:
         if os.path.lexists(old_path):
             with core.Board(old_path).lease(exclusive=True) as old:
-                archive = cutover(old, new_path)
+                archive = cutover(old, new_path, allow_live_runs=allow_live_runs)
         else:
             with core.Board(new_path).lease(exclusive=True) as new:
                 require_owner(new)

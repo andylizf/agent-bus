@@ -27,8 +27,8 @@ class BoardMove(BusTest):
                 for part, mode in move.owned_json(old, move.SEAL, core.MOVE_LIMIT).items():
                     move.directory_mode(old, part.split("/"), mode)
 
-    def cutover(self, check=True):
-        return self.bus("move-board", str(self.root), str(self.target), check=check)
+    def cutover(self, *options, check=True):
+        return self.bus("move-board", *options, str(self.root), str(self.target), check=check)
 
     def installed_code(self):
         build_root = runner.build_root
@@ -123,16 +123,42 @@ class BoardMove(BusTest):
                 self.assertNotEqual(self.bus("ls").returncode, 0)
                 self.assertEqual(core.load_conf(), self.pin)
 
-    def test_live_or_unknown_run_refuses_move(self):
+    def test_allow_live_runs_refuses_legacy_and_unknown_occupancy(self):
         sup = self.supervisor()
         with core.Board.from_conf() as board:
             sup.publish_entry(board)
-        result = self.cutover(check=False)
+        result = self.cutover("--allow-live-runs", check=False)
         self.assertIn(sup.rid, result.stderr)
         self.assertIn("runs (including unknown occupancy)", result.stderr)
-        (self.root / "agents" / ".heartbeat" / sup.rid).unlink()
-        self.assertIn(sup.rid, self.cutover(check=False).stderr)
+        with self.installed_code(), core.Board.from_conf() as board:
+            sup.publish_entry(board)
+        hb = self.root / "agents" / ".heartbeat" / sup.rid
+        hb.write_text("v2.0.9\n")
+        self.assertIn(sup.rid, self.cutover("--allow-live-runs", check=False).stderr)
+        hb.unlink()
+        self.assertIn(sup.rid, self.cutover("--allow-live-runs", check=False).stderr)
+        self.assertTrue(self.root.exists())
         self.assertFalse(self.target.exists())
+
+    def test_allow_live_runs_lists_the_run_and_leaves_its_records_in_the_archive(self):
+        sup = self.supervisor()
+        (self.root / "inbox" / sup.rid).mkdir()
+        sup.s["gpus"] = [0, 2, 3]
+        entry = f"{sup.rid}.json"
+        with self.installed_code(), core.Board.from_conf() as board:
+            sup.publish_entry(board)
+        refusal = self.cutover(check=False)
+        self.assertIn("cutover requires an empty board", refusal.stderr)
+        self.assertIn(sup.rid, refusal.stderr)
+        result = self.cutover("--allow-live-runs")
+        warning, summary = result.stdout.splitlines()
+        self.assertIn(f"{sup.rid} (owner {core.USER}, GPUs 0,2-3, started {sup.s['started']} Unix seconds)", warning)
+        self.assertIn("keeps running; invisible on the new board until it ends; owner release works privately", warning)
+        self.assertIn(f"board active at {self.target}", summary)
+        self.assertTrue((self.retired / "agents" / entry).is_file())
+        self.assertTrue((self.retired / "inbox" / sup.rid).is_dir())
+        self.assertEqual(list((self.target / "agents").glob("*.json")), [])
+        self.assertEqual(list((self.target / "inbox").iterdir()), [])
 
     def test_orphan_inbox_requires_its_owners_archived_end_record(self):
         sup = self.supervisor()
@@ -140,7 +166,7 @@ class BoardMove(BusTest):
         data = sup.entry()
         (self.root / "archive" / f"{sup.rid}-123.json").write_bytes(core.dumps(data))
         self.bus("adopt", "--all", check=True)
-        self.assertIn("run inbox without an end record", self.cutover(check=False).stderr)
+        self.assertIn("run inbox without an end record", self.cutover("--allow-live-runs", check=False).stderr)
         self.assertEqual(self.bus_json("gc", "--mine", "--json")["unknown"], [sup.rid])
         sup.s.update(state="ended", entry_state="ended", ended=core.now())
         sup.save()
@@ -261,7 +287,7 @@ class BoardMove(BusTest):
         (self.root / "archive" / f"{rid}-123.json").write_bytes(core.dumps(end))
         with core.Board.from_conf() as board, patch.object(board, "inbox_owner", return_value=other):
             with self.assertRaisesRegex(core.Refused, rf"run inbox without an end record: {rid}"):
-                move.require_empty(board)
+                move.check_cutover(board)
 
     def test_second_install_cannot_clear_an_inbox_while_first_install_starts(self):
         other = self.tmp / "other"
@@ -295,11 +321,11 @@ class BoardMove(BusTest):
         t = core.now()
         info = self.bus_json("book", "--gpus", "0", "--from", str(t + 3600), "--to", str(t + 7200),
                              "--objection", "3s", "--json")
-        result = self.cutover(check=False)
+        result = self.cutover("--allow-live-runs", check=False)
         self.assertIn("open objection windows", result.stderr)
         self.assertIn(info["id"], result.stderr)
         wait_for(lambda: core.now() >= info["objection_close"], 5, what="objection window closing")
-        result = self.cutover(check=False)
+        result = self.cutover("--allow-live-runs", check=False)
         self.assertIn("pending or standing bookings", result.stderr)
         self.assertIn(info["id"], result.stderr)
         self.assertFalse(self.target.exists())
@@ -342,9 +368,9 @@ class BoardMove(BusTest):
         with core.Board(str(self.root)) as old, patch.object(core.os, "stat", side_effect=record_stat), \
                 patch.object(core, "owner_name", side_effect=lambda uid: "author" if uid == foreign_uid else core.USER):
             with self.assertRaisesRegex(core.Refused, r"move-capable build in the last 14 days: author"):
-                move.require_empty(old)
+                move.check_cutover(old)
             with patch.object(core, "read_json", side_effect=by_owner):
-                move.require_empty(old)
+                move.check_cutover(old)
                 log_ctime += 2
 
                 def older_marker(fd, name, *args):
@@ -355,7 +381,7 @@ class BoardMove(BusTest):
 
                 with patch.object(core, "read_json", side_effect=older_marker):
                     with self.assertRaisesRegex(core.Refused, r"author \(unreported\)"):
-                        move.require_empty(old)
+                        move.check_cutover(old)
 
     def test_budget_carries_exact_intervals_without_receipts_or_seen_cache(self):
         t = core.now()
