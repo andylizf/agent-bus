@@ -2,7 +2,9 @@
 
 import os
 import secrets
+import stat
 import sys
+import time
 from pathlib import Path
 
 from . import core, runner
@@ -25,7 +27,7 @@ def ctl(*args):
 
 def service_state(name):
     rc, out, err = runner.sysctl("show", name, "-pLoadState", "-pUnitFileState", "-pActiveState",
-                                 "-pFragmentPath", timeout=4)
+                                 "-pFragmentPath", "-pInvocationID", timeout=4)
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     # systemctl may return nonzero for an absent unit while still reporting its explicit load state.
     if not props.get("LoadState") or (rc and props["LoadState"] != "not-found"):
@@ -35,6 +37,40 @@ def service_state(name):
 
 def save(record):
     core.write_private(record_path(), record)
+
+
+def file_state(path):
+    try:
+        entry = path.lstat()
+        identity = [entry.st_dev, entry.st_ino]
+        if not stat.S_ISREG(entry.st_mode):
+            return identity, None
+        with path.open() as stream:
+            opened = os.fstat(stream.fileno())
+            return identity, stream.read() if identity == [opened.st_dev, opened.st_ino] else None
+    except FileNotFoundError:
+        return None, None
+
+
+def invocation(props):
+    value = props.get("InvocationID")
+    return value if value and value != "0" * 32 else None
+
+
+def recovery_unit(record):
+    return f"{record['name'].removesuffix('.service')}-trial-{record['token']}.service"
+
+
+def schedule_recovery(record, bus):
+    env = runner.passthrough_env() + [f"--setenv={key}={os.environ[key]}"
+                                    for key in ("HOME", "XDG_CONFIG_HOME", "PATH") if key in os.environ]
+    rc, out = runner.systemd_run([
+        "--collect", f"--unit={recovery_unit(record)}", "-p", "Type=exec",
+        "-p", "Restart=on-failure", "-p", "RestartSec=5", *env, "--",
+        sys.executable, "-IB", bus, "_sampler-trial-recover", record["token"],
+    ], timeout=4)
+    if rc:
+        raise Refused(f"cannot schedule sampler trial cleanup: {out.strip()}")
 
 
 def start(pending, bus, unit, content):
@@ -51,76 +87,111 @@ def start(pending, bus, unit, content):
     unit = Path(unit)
     name = unit.name
     before = service_state(name)
-    existing = Path(before["FragmentPath"]) if before.get("FragmentPath") else unit
-    try:
-        original = existing.read_text()
-    except FileNotFoundError:
-        if before["LoadState"] != "not-found":
-            raise Refused(f"cannot record the existing sampler unit file: {existing}") from None
-        original = None
+    existing = Path(before["FragmentPath"]).resolve() if before.get("FragmentPath") else unit
+    identity, original = file_state(existing)
+    if original is None and (identity is not None or before["LoadState"] != "not-found"):
+        raise Refused(f"cannot record the existing sampler unit file: {existing}")
     record = dict(transaction=transaction(pending), host=core.HOST, name=name, file=str(existing),
-                  before=before, original=original, created=content if original is None else None,
+                  before=before, original=original, identity=identity,
                   token=secrets.token_hex(6))
     save(record)
     # Older upgraders cannot restore this service themselves. The helper starts before any unit mutation
     # and waits on the upgrade lock until rollback has handed the runs to the previous readers.
-    env = runner.passthrough_env() + [f"--setenv={key}={os.environ[key]}"
-                                    for key in ("HOME", "XDG_CONFIG_HOME", "PATH") if key in os.environ]
-    rc, out = runner.systemd_run([
-        "--collect", f"--unit={name.removesuffix('.service')}-trial-{record['token']}",
-        "-p", "Type=exec", "-p", "Restart=on-failure", "-p", "RestartSec=5", *env, "--",
-        sys.executable, "-IB", bus, "_sampler-trial-recover", record["token"],
-    ], timeout=4)
-    if rc:
+    try:
+        schedule_recovery(record, bus)
+    except Refused:
         record_path().unlink(missing_ok=True)
-        raise Refused(f"cannot schedule sampler trial cleanup: {out.strip()}")
-    if record["created"] is not None:
+        raise
+    if identity is None:
         unit.parent.mkdir(parents=True, exist_ok=True)
         tmp = unit.with_name(unit.name + ".trial-" + record["token"])
         try:
-            tmp.write_text(content)
+            with tmp.open("x") as stream:
+                stream.write(content)
+                stat = os.fstat(stream.fileno())
+            record.update(identity=[stat.st_dev, stat.st_ino], staged=content)
+            save(record)
             os.link(tmp, unit)  # A file installed independently during the trial belongs to its owner.
+            record["created"] = True
+            save(record)
         finally:
             tmp.unlink(missing_ok=True)
         ctl("daemon-reload")
     current = service_state(name)
+    if not matches_file(record) or not matches_fragment(record, current):
+        raise Refused("sampler unit changed during the trial")
     if current["LoadState"] == "not-found":
+        ctl("link", "--runtime", str(existing))
         record["linked"] = True
         save(record)
-        ctl("link", "--runtime", str(existing))
     if before.get("ActiveState") == current.get("ActiveState") == "inactive":
-        record["started"] = True
+        ctl("start", name)
+        started = service_state(name)
+        if not matches_file(record) or not started.get("FragmentPath") or not matches_fragment(record, started) \
+                or not invocation(started):
+            raise Refused(f"cannot identify the sampler invocation started by the trial: {started}")
+        record["invocation"] = invocation(started)
         save(record)
-        ctl("start", "--no-block", name)
+
+
+def matches_file(record):
+    identity = record.get("identity")
+    return identity is not None and file_state(Path(record["file"])) == (
+        identity, record.get("staged", record["original"]))
+
+
+def matches_fragment(record, props):
+    fragment = props.get("FragmentPath")
+    # Units linked from outside systemd's search path can report the runtime symlink.
+    return not fragment or os.path.realpath(fragment) == os.path.realpath(record["file"])
+
+
+def inactive_owned_unit(record, props):
+    return (not invocation(props) and props.get("ActiveState") == "inactive"
+            and matches_fragment(record, props) and matches_file(record))
+
+
+def rollback_unit(record):
+    name = record["name"]
+    expected = record.get("invocation")
+    current = service_state(name)
+    if not matches_fragment(record, current):
+        return
+    if expected and invocation(current) == expected:
+        if not matches_file(record):
+            return
+        if not runner.stop_invocation(expected):
+            raise Refused("could not stop the sampler trial invocation")
+        deadline = time.monotonic() + 8
+        while invocation(current := service_state(name)) == expected:
+            if time.monotonic() >= deadline:
+                raise Refused("sampler trial invocation is still stopping")
+            time.sleep(0.1)
+    # A replacement invocation, including one started by an installer, owns the unit now.
+    if not inactive_owned_unit(record, current):
+        return
+    if record.get("linked") and current["LoadState"] != "not-found":
+        ctl("disable", "--runtime", name)
+        current = service_state(name)
+    # The staged inode proves the link succeeded even if the probe died before it saved 'created'.
+    if record.get("staged") is not None and inactive_owned_unit(record, current):
+        Path(record["file"]).unlink()
+        ctl("daemon-reload")
 
 
 def finish(record, *, success):
-    path = Path(record["file"])
-    expected = record["created"] if record["created"] is not None else record["original"]
-    try:
-        actual = path.read_text()
-    except FileNotFoundError:
-        actual = None
-    if actual == expected and actual is not None:
-        name = record["name"]
-        if success:
-            if record["created"] is not None:
-                ctl("enable", str(path))
-        else:
-            present = service_state(name)["LoadState"] != "not-found" if (
-                record.get("started") or record.get("linked")) else False
-            if present and record.get("started"):
-                ctl("stop", name)
-            if present and record.get("linked"):
-                ctl("disable", "--runtime", name)
-            if record["created"] is not None:
-                path.unlink()
-                ctl("daemon-reload")
-    elif actual is not None:
-        print(f"bus: keeping independently changed sampler unit {path}", file=sys.stderr)
-    elif record["created"] is not None and not success:
-        ctl("daemon-reload")
+    started = False
+    if matches_file(record):
+        if success and record.get("staged") is not None:
+            ctl("enable", record["file"])
+            current = service_state(record["name"])
+            if current.get("ActiveState") in ("inactive", "failed") and matches_file(record):
+                ctl("start", "--no-block", record["name"])
+                started = True
+        elif not success and (record.get("staged") is not None or record.get("linked") or record.get("invocation")):
+            rollback_unit(record)
     record_path().unlink(missing_ok=True)
+    return started
 
 
 def rollback(pending):
@@ -133,6 +204,35 @@ def confirmed(trial, state):
     return (runner.installed_build() == trial["build"] and
             any(e.get("build") == trial["build"] and e.get("commit") == trial["commit"]
                 and e.get("time", 0) >= trial["time"] for e in state.get("upgrades", [])))
+
+
+def resume():
+    """Recover on ordinary startup without waiting on an upgrader or a supervisor takeover."""
+    if not record_path().exists():
+        return False
+    from . import auto_upgrade
+
+    lock = auto_upgrade.lock()
+    if not lock.acquire():
+        return False
+    try:
+        record = core.read_private(record_path())
+        if not record or record.get("host") != core.HOST:
+            return False
+        state = auto_upgrade.read_state()
+        pending = state.get("pending")
+        trial = record["transaction"]
+        if pending and transaction(pending) == trial:
+            helper = service_state(recovery_unit(record))
+            if helper["LoadState"] == "not-found":
+                schedule_recovery(record, runner.own_bus())
+            return False
+        return finish(record, success=confirmed(trial, state))
+    except (OSError, Refused) as error:
+        print(f"bus: sampler trial recovery: {error}", file=sys.stderr)
+        return False
+    finally:
+        lock.release()
 
 
 def recover(token):

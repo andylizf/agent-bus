@@ -95,7 +95,7 @@ def main():
             run("systemctl", "--user", "stop", unit)
         if args.integration:
             env.update(AGENT_BUS_TEST_ROOT=str(root / "fixtures"), AGENT_BUS_TEST_REQUIRE_SYSTEMD="1")
-            for selector in ("test_sampler.", "test_graphics_apps.", "test_rework3.HandoffRecovery.",
+            for selector in ("test_sampler.", "test_sampler_rollout.", "test_graphics_apps.", "test_rework3.HandoffRecovery.",
                              "test_rework3.PartialHold.", "test_rework6.FailedScanPublishesAllGpus.",
                              "test_rework6.IdentitiesEndToEnd.", "test_runs.Fallback.",
                              "test_core.Setup.test_install_preflight_failure_keeps_previous_build",

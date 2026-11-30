@@ -201,6 +201,10 @@ def _lock():
 
 
 def run(lock_fd=None):
+    from . import sampler_rollout
+
+    if sampler_rollout.resume() and lock_fd is None:
+        return
     fd = _lock() if lock_fd is None else lock_fd
     if fd is None:
         return

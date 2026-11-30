@@ -1863,6 +1863,9 @@ class Supervisor:
     # --- the loop
 
     def run(self):
+        from . import sampler_rollout
+
+        sampler_rollout.resume()
         if not self.lock.acquire():
             print(f"bus: another supervisor holds {self.rid}; this one exits", file=sys.stderr)
             return 3
@@ -2349,7 +2352,9 @@ def cmd_reconcile(rid, confirm):
 
 def cmd_adopt_all():
     """Start a supervisor for every nonterminal run of this host whose supervisor lock is free."""
-    from . import auto_upgrade
+    from . import auto_upgrade, sampler_rollout
+
+    sampler_rollout.resume()
     if auto_upgrade.read_state().get("pending"):
         recovery = auto_upgrade.lock()
         if not recovery.acquire():

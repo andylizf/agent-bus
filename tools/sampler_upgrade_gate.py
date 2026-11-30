@@ -40,7 +40,7 @@ def set_driver(path, gpus):
     tmp.replace(path)
 
 
-def transaction(previous, *, fail):
+def transaction(previous, *, fail, interrupt_cleanup):
     sys.path.insert(0, str(previous / "lib"))
     from agentbus import auto_upgrade, cli, core, runner
 
@@ -63,8 +63,20 @@ def transaction(previous, *, fail):
             snapshot = Path(os.environ["AGENT_BUS_SAMPLE_DIR"], "gpus.json")
             wait_for(lambda: (core.read_private(snapshot) or {}).get("failed"), "failed sample after the switch")
 
+    real_probe = auto_upgrade.probe
+
+    def probe(build, runs):
+        version = real_probe(build, runs)
+        if interrupt_cleanup and selected:
+            trial = core.read_private(Path(core.STATE(), "sampler-trial.json"))
+            name = trial["name"].removesuffix(".service") + f"-trial-{trial['token']}.service"
+            rc, out, err = runner.sysctl("stop", name)
+            assert rc == 0, out + err
+        return version
+
     # The candidate is staged locally. Both probes, the symlink switches and live-run checks run in v2.0.13.
     with patch.object(auto_upgrade, "update", return_value=(candidate, plan)), \
+         patch.object(auto_upgrade, "probe", side_effect=probe), \
          patch.object(auto_upgrade, "TAKEOVER_S", 20):
         result, rc = auto_upgrade.check(flip)
     print(json.dumps(dict(result=result, rc=rc, candidate_selected=selected)))
@@ -170,11 +182,21 @@ def gate(previous):
                 runner.sysctl("daemon-reload")
 
                 set_driver(spec, gpus)
-                upgraded = json.loads(command(*args, env=env))
+                upgraded = json.loads(command(*args, "--interrupt-cleanup", env=env))
                 assert upgraded == {"rc": 0, "result": "upgraded v2.0.13 to v2.0.99", "candidate_selected": True}, upgraded
                 assert runner.installed_build() != old
                 assert runner.unit_props(info["main_unit"], *fields) == before
                 assert runner.load_state(rid)["state"] == "running"
+                assert sampler_rollout.record_path().exists() and not enabled()
+                original = sampler.read()
+                rc, out, err = runner.sysctl("disable", "--runtime", "--now", unit)
+                assert rc == 0, out + err
+                assert runner.unit_props(unit, "ActiveState")["ActiveState"] == "inactive"
+                command(*bus, "adopt", "--all", env=env)
+                wait_for(enabled, "sampler enablement recovered on ordinary startup")
+                wait_for(lambda: (sampler.read() or {}).get("pid") not in (None, original["pid"]),
+                         "covering sample from the recovered service")
+                assert not sampler_rollout.record_path().exists()
                 snapshot = sampler.read()
                 assert set(sampler.index(snapshot)) == {0, 1}, snapshot
                 wait_for(enabled, "sampler enablement after the completed upgrade")
@@ -188,6 +210,7 @@ def gate(previous):
                 assert release["released"], release
                 print(json.dumps(dict(upgrade=upgraded["result"], rollback=failure, watchdog=True,
                                       absent_cleanup=["before", "after"], active_preserved=True, disabled_preserved=True,
+                                      startup_recovered=True,
                                       age_s=round(age, 3), gpu_count=2, release=release["released"])), flush=True)
             finally:
                 units = runner.sysctl("list-units", "--all", "--plain", "--no-legend", prefix + "*")[1]
@@ -203,8 +226,9 @@ if __name__ == "__main__":
     parser.add_argument("previous", type=Path, help="source tree for the v2.0.13 baseline")
     parser.add_argument("--transaction", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fail", choices=("before", "after"), help=argparse.SUPPRESS)
+    parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.transaction:
-        transaction(args.previous.resolve(), fail=args.fail)
+        transaction(args.previous.resolve(), fail=args.fail, interrupt_cleanup=args.interrupt_cleanup)
     else:
         gate(args.previous.resolve())
