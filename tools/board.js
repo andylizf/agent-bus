@@ -27,6 +27,7 @@ const kindOf = entry => entry.kind === "scheduled" ? "scheduled" : "backfill";
 const kindLabel = entry => kindOf(entry) === "scheduled" ? "Scheduled" : "Backfill";
 
 const UNKNOWN = "Unknown user";
+const occupantWarnings = { off: "Not on board", unknown: "Owner unknown", unresolved: "Run attribution unresolved" };
 const IN_USE_MB = 2048;  // a CUDA context alone stays below this; more memory, or any utilization, is someone's work
 const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.mem_mb > IN_USE_MB || gpu.util > 0;
 
@@ -36,17 +37,20 @@ function gpuStatus(gpu, entries) {
   if (!inUse(gpu)) return entries.length ? ["claimed", "Claimed"] : ["free", "Free"];
   const users = Object.keys(gpu.users).filter(user => user !== UNKNOWN);
   if (!users.length) return ["unattributed", "In use, owner unknown"];
-  if (users.some(user => occupantKind(user, entries) === "off")) return ["offboard", "Not on board"];
+  const kinds = users.map(user => occupantKind(user, entries));
+  if (kinds.includes("off")) return ["offboard", "Not on board"];
   if (Object.hasOwn(gpu.users, UNKNOWN)) return ["unattributed", "In use, some owners unknown"];
+  if (kinds.includes("unresolved")) return ["unresolved", occupantWarnings.unresolved];
   return ["busy", "In use"];
 }
 
-// Scheduled owners are prominent, backfill is muted, off-board and unknown use are warnings.
 function occupantKind(user, entries) {
   if (user === UNKNOWN) return "unknown";
-  const mine = entries.filter(entry => entry.user === user && entry.state !== "needs-reconcile");
+  const mine = entries.filter(entry => entry.user === user);
   if (!mine.length) return "off";
-  return mine.some(entry => kindOf(entry) === "scheduled") ? "scheduled" : "backfill";
+  const active = mine.filter(entry => entry.state !== "needs-reconcile");
+  if (!active.length) return "unresolved";
+  return active.some(entry => kindOf(entry) === "scheduled") ? "scheduled" : "backfill";
 }
 
 function colors(data) {
@@ -68,12 +72,13 @@ function tile(gpu, entries, slots, now) {
   const [state, label] = gpuStatus(gpu, entries);
   const active = entries.filter(entry => entry.state !== "needs-reconcile");
   const colour = user => user === UNKNOWN ? "var(--crit)" : slots.get(user);
-  const flags = { off: '<span class="flag">Not on board</span>', unknown: '<span class="flag">Owner unknown</span>' };
   let occupants = users.map(([user, mb]) => {
     const kind = occupantKind(user, entries);
+    const warning = occupantWarnings[kind];
+    const flag = warning ? `<span class="flag">${warning}</span>` : "";
     return `
     <li class="who ${kind}"><span class="dot" style="--c:${colour(user)}"></span>
-      <span class="name">${esc(user)}</span><span class="mem">${mb ? gib(mb) + " GiB" : ""}</span>${flags[kind] || ""}</li>`;
+      <span class="name">${esc(user)}</span><span class="mem">${mb ? gib(mb) + " GiB" : ""}</span>${flag}</li>`;
   }).join("");
   if (state === "unattributed" && !users.length) occupants = `
     <li class="who unknown"><span class="dot" style="--c:var(--crit)"></span>
@@ -119,7 +124,8 @@ function tile(gpu, entries, slots, now) {
 
 function warnings(data, entries) {
   const states = data.gpus.map(g => gpuStatus(g, entries(g.gpu))[0]);
-  return [["unattributed", "in use, owner unknown"], ["offboard", "not on board"]].map(([state, text]) => {
+  return [["unattributed", "in use, owner unknown"], ["offboard", "not on board"],
+    ["unresolved", "with unresolved run attribution"]].map(([state, text]) => {
     const n = states.filter(s => s === state).length;
     return n ? `<span class="chip alert ${state}"><b>${n}</b> GPU${n === 1 ? "" : "s"} ${text}</span>` : "";
   }).join("");
@@ -162,8 +168,9 @@ function calendar(data, slots) {
         detail: entry.until ? windowText(a, entry.until, now) : "End unknown" });
     }
     for (const [user, mb] of grouped(gpu)) {
-      if (["off", "unknown"].includes(occupantKind(user, entries))) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg",
-        label: user === UNKNOWN ? "Owner unknown" : "Not on board", detail: `${gib(mb)} GiB on GPU ${gpu.gpu}, end unknown` });
+      const label = occupantWarnings[occupantKind(user, entries)];
+      if (label) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg", label,
+        detail: `${gib(mb)} GiB on GPU ${gpu.gpu}, end unknown` });
     }
     if (gpu.available && inUse(gpu) && !Object.keys(gpu.users).length) items.push({ a: now, b: now + 3 * HOUR,
       user: UNKNOWN, type: "unreg", label: "Owner unknown", detail: `${gib(gpu.mem_mb)} GiB on GPU ${gpu.gpu}, no process listed` });

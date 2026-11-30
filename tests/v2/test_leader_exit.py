@@ -83,9 +83,16 @@ class LeaderExit(unittest.TestCase):
         identity = self.patch(core, "identity_state", return_value="alive")
         other = "other-run"
         path = "/agentbus-other.slice"
+        main = "other-main.service"
+        group = self.root / path.lstrip("/") / main
+        group.mkdir(parents=True)
         cgroup = self.patch(core, "proc_cgroup", return_value="/session.scope")
-        core.write_private(runner.state_path(other), dict(id=other, host=core.HOST, state="running",
-                           mode="systemd", units={"cgroup_path": path}))
+        core.write_private(runner.state_path(other), dict(id=other, run="other-generation", host=core.HOST,
+                           state="running", mode="systemd",
+                           units={"slice": path.lstrip("/"), "main": main, "cgroup_path": path}))
+        core.write_private(Path(runner.ctl_dir(other)) / "main-cgroup.json",
+                           dict(run="other-generation", path=path + "/" + main, boot="boot",
+                                identity=[group.stat().st_dev, group.stat().st_ino]))
         self.gpu.return_value = (False, [pid], [], None)
         self.gpu.held = {1: [pid]}
         self.assertFalse(self.sup.verify()[0])
@@ -93,10 +100,17 @@ class LeaderExit(unittest.TestCase):
 
         self.gpu.return_value = (True, [], [], None)
         self.assertFalse(self.sup.verify()[0])  # Gone from the GPU, still alive in the login session.
-        cgroup.return_value = path + "/job.service"
+        cgroup.return_value = path + "/" + main
         identity.return_value = "unknown"
         self.assertFalse(self.sup.verify()[0])
         identity.return_value = "alive"
+        old_group = group.parent.with_name("original-other.slice")
+        group.parent.rename(old_group)
+        group.mkdir(parents=True)
+        self.assertFalse(self.sup.verify()[0])
+        self.assertEqual(self.sup.s["unresolved"], {str(pid): ident})
+        group.parent.rename(group.parent.with_name("reused-other.slice"))
+        old_group.rename(group.parent)
         self.assertEqual(self.sup.verify(), (True, []))
         self.assertEqual(self.sup.s["unresolved"], {})
 

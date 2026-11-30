@@ -252,8 +252,9 @@ PREPARING_INBOX_MODE = 0o500
 
 def cgroup_of(unit, tries=1):
     for i in range(tries):
-        cg = unit_props(unit, "ControlGroup").get("ControlGroup") or ""
-        if cg.startswith("/"):
+        ok, props = unit_query(unit, "ControlGroup")
+        cg = props.get("ControlGroup") or ""
+        if ok and cg.startswith("/"):
             return cg
         time.sleep(0.2 * (i + 1)) if i + 1 < tries else None
     return None
@@ -474,11 +475,41 @@ def test_unreadable(pid):
     return str(pid) in (os.environ.get("AGENT_BUS_TEST_UNREADABLE_CGROUP") or "").split(",")
 
 
+def pinned_run_slice(st):
+    """The slice containing this generation's pinned main cgroup, if that cgroup still exists."""
+    try:
+        rid = core.component(st.get("id"), "run id")
+        fd = core.walk(os.path.join(core.STATE(), "ctl", rid))
+        try:
+            record = core.read_json(fd, "main-cgroup.json")
+        finally:
+            os.close(fd)
+        if record is None:
+            return None
+        pin = record[0]
+        boot = core.boot_id()
+        if not st.get("run") or pin.get("run") != st["run"] or boot == "no-proc" or pin.get("boot") != boot:
+            return None
+        path = pin.get("path")
+        units = st.get("units") or {}
+        if (not isinstance(path, str) or not path.startswith("/")
+                or path.split("/")[-2:] != [units.get("slice"), units.get("main")]):
+            return None
+        slice_path = os.path.dirname(path)
+        if units.get("cgroup_path") not in (None, "", slice_path):
+            return None
+        fd = core.walk(CG_ROOT + path)
+        try:
+            return slice_path if cgroup_identity(fd) == pin.get("identity") else None
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, Refused):
+        return None
+
+
 def other_runs_attribution(rid):
-    """pid -> the id of another live run of this user that its own records show the pid belongs to (in its slice, a
-    recorded escape of it, or its fallback process group), else None."""
+    """pid -> another live run of this user with a recorded match for the process and its run generation."""
     others = []
-    paths = {}
     for name in os.listdir(runs_dir()):
         if not name.endswith(".json") or name.endswith((".job.json", ".admit.json")) or name[:-5] == rid:
             continue
@@ -489,19 +520,16 @@ def other_runs_attribution(rid):
     def attr(pid):
         cg = None if test_unreadable(pid) else core.proc_cgroup(pid)
         for st in others:
-            if st.get("mode") == "systemd" and cg:
+            rec = (st.get("escaped") or {}).get(str(pid))
+            escaped = rec and core.identity_alive(rec)
+            if st.get("mode") == "systemd":
                 units = st.get("units") or {}
                 path = units.get("cgroup_path")
-                slice_unit = units.get("slice")
-                # The job can reach the GPU before its launcher saves the slice path.
-                if not path and slice_unit in cg.split("/"):
-                    if slice_unit not in paths:
-                        paths[slice_unit] = cgroup_of(slice_unit)
-                    path = paths[slice_unit]
-                if in_tree(cg, path):
+                candidate = cg and (in_tree(cg, path) if path else units.get("slice") in cg.split("/"))
+                if (escaped or candidate) and (verified := pinned_run_slice(st)) and (escaped or in_tree(cg, verified)):
                     return st["id"]
-            rec = (st.get("escaped") or {}).get(str(pid))
-            if rec and core.identity_alive(rec):
+                continue
+            if escaped:
                 return st["id"]
             leader = st.get("leader")
             if st.get("mode") == "fallback" and leader and core.identity_state(leader) == "alive":

@@ -165,7 +165,18 @@ class Page(unittest.TestCase):
         self.assertEqual(page.public_feed(data)["entries"][0]["state"], "needs-reconcile")
 
         data["gpus"][1].update(users={"alice": 23000}, mem_mb=23000, util=50)
-        self.assertIn('aria-label="GPU 1, Not on board"', tiles(page.render(data))[1])
+        body = page.render(data)
+        t = tiles(body)[1]
+        self.assertIn('aria-label="GPU 1, Run attribution unresolved"', t)
+        self.assertIn('<span class="flag">Run attribution unresolved</span>', t)
+        self.assertNotIn("Not on board", t)
+        self.assertIn("alice · Run attribution unresolved", body)
+        self.assertIn('<b>0</b> of 4 free', body)
+
+        data["entries"].append(dict(hold, state="running"))
+        t = tiles(page.render(data))[1]
+        self.assertIn('aria-label="GPU 1, In use"', t)
+        self.assertNotIn("Run attribution unresolved", t)
 
     def test_public_feed_exposes_only_display_fields(self):
         data = sample()

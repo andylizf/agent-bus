@@ -122,5 +122,15 @@ test("reconciliation holds outlive the estimated end", () => {
   assert.doesNotMatch(calendar, /class="blk backfill/);
 
   data.gpus[1] = gpu(1, 80000, 90, { bob: 79900 });
-  assert.match(render(data).tiles[1], /aria-label="GPU 1, Not on board"/);
+  const occupied = render(data);
+  assert.match(occupied.tiles[1], /aria-label="GPU 1, Run attribution unresolved"/);
+  assert.match(occupied.tiles[1], /<span class="flag">Run attribution unresolved<\/span>/);
+  assert.doesNotMatch(occupied.tiles[1], /Not on board/);
+  assert.match(occupied.calendar, /bob · Run attribution unresolved/);
+  assert.match(occupied.summary, /<b>1<\/b> of 4 free/);
+
+  data.entries.push({ ...hold, state: "running" });
+  const active = render(data).tiles[1];
+  assert.match(active, /aria-label="GPU 1, In use"/);
+  assert.doesNotMatch(active, /Run attribution unresolved/);
 });

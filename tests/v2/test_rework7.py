@@ -26,19 +26,38 @@ class PartialReleaseRecomputed(BusTest):
 class EscapeIdentity(BusTest):
     def test_live_slice_is_attributed_before_its_path_is_saved(self):
         other = f"{core.USER}-20261130-000000-other"
-        unit = core.unit_name(other) + ".slice"
+        unit, main = core.unit_name(other) + ".slice", core.unit_name(other) + "-main.service"
         path = "/user.slice/agentbus.slice/" + unit
-        core.write_private(runner.state_path(other), dict(id=other, state="starting", mode="systemd", host=core.HOST,
-                                                         units={"slice": unit, "cgroup_path": None}))
-        with mock.patch.object(runner, "cgroup_of", return_value=path) as lookup, \
-                mock.patch.object(core, "proc_cgroup", side_effect=[path + "/main.service", "/session.scope"]):
+        group = self.tmp / (path + "/" + main).lstrip("/")
+        group.mkdir(parents=True)
+        state = dict(id=other, run="generation", state="starting", mode="systemd", host=core.HOST,
+                     units={"slice": unit, "main": main, "cgroup_path": None})
+        core.write_private(runner.state_path(other), state)
+        pin_file = os.path.join(runner.ctl_dir(other), "main-cgroup.json")
+        with mock.patch.object(runner, "CG_ROOT", str(self.tmp)), \
+                mock.patch.object(core, "boot_id", return_value="boot"), \
+                mock.patch.object(core, "proc_cgroup", return_value=path + "/" + main) as process:
             attribute = runner.other_runs_attribution("releasing")
+            self.assertIsNone(attribute(42))
+            pin = dict(run=state["run"], path=process.return_value, boot="boot",
+                       identity=[group.stat().st_dev, group.stat().st_ino])
+            core.write_private(pin_file, pin)
             self.assertEqual(attribute(42), other)
-            self.assertIsNone(attribute(43))
-            lookup.assert_called_once_with(unit)
-        with mock.patch.object(runner, "cgroup_of", return_value=None), \
-                mock.patch.object(core, "proc_cgroup", return_value=path + "/main.service"):
+            core.write_private(pin_file, dict(pin, run="different-generation"))
+            self.assertIsNone(attribute(42))
+            core.write_private(pin_file, pin)
+            group.parent.rename(group.parent.with_name("original.slice"))
+            group.mkdir(parents=True)
+            self.assertIsNone(attribute(42))
+            state["units"]["cgroup_path"] = path
+            core.write_private(runner.state_path(other), state)
             self.assertIsNone(runner.other_runs_attribution("releasing")(42))
+
+    def test_cgroup_of_ignores_matching_stdout_from_failed_systemctl(self):
+        stdout = "ControlGroup=/user.slice/agentbus.slice\n"
+        with mock.patch.object(runner, "sysctl", side_effect=[(1, stdout, "failed"), (0, stdout, "")]):
+            self.assertIsNone(runner.cgroup_of("agentbus.slice"))
+            self.assertEqual(runner.cgroup_of("agentbus.slice"), "/user.slice/agentbus.slice")
 
     @unittest.skipUnless(LINUX, "pidfd")
     def test_a_process_that_exits_during_the_check_is_not_recorded(self):

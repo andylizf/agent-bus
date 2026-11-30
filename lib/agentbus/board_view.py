@@ -58,6 +58,7 @@ def occupants(g):
 
 
 UNKNOWN = "Unknown user"
+OCCUPANT_WARNINGS = {"off": "Not on board", "unknown": "Owner unknown", "unresolved": "Run attribution unresolved"}
 IN_USE_MB = 2048  # a CUDA context alone stays below this; more memory, or any utilization, is someone's work
 
 
@@ -74,21 +75,27 @@ def gpu_status(g, entries):
     named = [u for u in g["users"] if u != UNKNOWN]
     if not named:
         return "unattributed", "In use, owner unknown"
-    if any(occupant_kind(u, entries) == "off" for u in named):
+    kinds = {occupant_kind(u, entries) for u in named}
+    if "off" in kinds:
         return "offboard", "Not on board"
     if UNKNOWN in g["users"]:
         return "unattributed", "In use, some owners unknown"
+    if "unresolved" in kinds:
+        return "unresolved", OCCUPANT_WARNINGS["unresolved"]
     return "busy", "In use"
 
 
 def occupant_kind(user, entries):
-    """How a user on a GPU is shown: scheduled (prominent), backfill (muted), off-board or unknown (warnings)."""
+    """How a user's GPU use relates to the entries for that GPU."""
     if user == UNKNOWN:
         return "unknown"
-    mine = [e for e in entries if e["user"] == user and e["state"] != "needs-reconcile"]
+    mine = [e for e in entries if e["user"] == user]
     if not mine:
         return "off"
-    return "scheduled" if any(e["protected"] for e in mine) else "backfill"
+    active = [e for e in mine if e["state"] != "needs-reconcile"]
+    if not active:
+        return "unresolved"
+    return "scheduled" if any(e["protected"] for e in active) else "backfill"
 
 
 def history_span(usage, now):
@@ -138,8 +145,7 @@ def tile(g, entries, slot, usage, now, span_s):
     for u, mb in occ:
         kind = occupant_kind(u, mine)
         colour = "var(--crit)" if u == UNKNOWN else f"var(--u{slot[u]})"
-        flag = {"off": '<span class="flag">Not on board</span>',
-                "unknown": '<span class="flag">Owner unknown</span>'}.get(kind, "")
+        flag = f'<span class="flag">{OCCUPANT_WARNINGS[kind]}</span>' if kind in OCCUPANT_WARNINGS else ""
         memory = f"{gib(mb):.1f} GiB" if mb else ""
         who.append(f'<li class="who {kind}"><span class="dot" style="--c:{colour}"></span>'
                    f'<span class="name">{esc(u)}</span><span class="mem">{memory}</span>{flag}</li>')
@@ -190,7 +196,8 @@ def warnings(gpus, entries):
     """Summary chips for GPUs whose use is not on the board, strongest first."""
     states = [gpu_status(g, [e for e in entries if g["gpu"] in e["gpus"]])[0] for g in gpus]
     out = []
-    for state, text in (("unattributed", "in use, owner unknown"), ("offboard", "not on board")):
+    for state, text in (("unattributed", "in use, owner unknown"), ("offboard", "not on board"),
+                        ("unresolved", "with unresolved run attribution")):
         n = states.count(state)
         if n:
             out.append(f'<span class="chip alert {state}"><b>{n}</b> GPU{"s" if n != 1 else ""} {text}</span>')
@@ -234,13 +241,14 @@ def calendar(data, slot, now):
     for g in data["gpus"]:
         entries = [e for e in data["entries"] if g["gpu"] in e["gpus"]]
         for u, mb in occupants(g):
-            if occupant_kind(u, entries) in ("off", "unknown"):
+            label = OCCUPANT_WARNINGS.get(occupant_kind(u, entries))
+            if label:
                 rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600,
-                                           user=u, label=u, mb=mb))
+                                           user=u, label=label, mb=mb))
         if g["available"] and in_use(g) and not g["users"]:
-            rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600, user=UNKNOWN, label=UNKNOWN,
-                                       mb=g["mem_mb"]))
-    # Off-board use is observed at now. Its faded label reserves drawing space only.
+            rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600, user=UNKNOWN,
+                                       label=OCCUPANT_WARNINGS["unknown"], mb=g["mem_mb"]))
+    # Use without a verified run is observed at now. Its faded label reserves drawing space only.
     def overlaps(a, b):
         if a["kind"] == "unreg":
             return b["a"] <= now < b["b"]
@@ -295,7 +303,7 @@ def calendar(data, slot, now):
                 if e["occupancy"] != "live":
                     detail += "\nHeartbeat unknown"
             else:
-                label = "Owner unknown" if it["user"] == UNKNOWN else "Not on board"
+                label = it["label"]
                 detail = f'{gib(it["mb"]):.1f} GiB on GPU {gi}, end unknown'
             tip = f'{it["user"]} · {label}\n{detail}'
             if it.get("note"):
@@ -386,7 +394,7 @@ def render(data, snapshot=False):
   <div class="legend">
     <span><i class="sw sw-scheduled"></i>Scheduled run</span>
     <span><i class="sw sw-backfill"></i>Backfill run</span>
-    <span><i class="sw sw-unreg"></i>Not on board · end unknown</span>
+    <span><i class="sw sw-unreg"></i>Observed use · run unverified</span>
     <span><i class="sw sw-book"></i>Booking</span>
     <span><i class="sw sw-clash"></i>Overlap</span>
     <span><i class="sw sw-night"></i>22:00–07:00</span>
@@ -615,6 +623,7 @@ td { overflow-wrap: anywhere; }
 .seg.backfill { background: color-mix(in srgb, var(--c) 42%, var(--bg)); }
 .seg.unknown { background: repeating-linear-gradient(135deg, var(--crit) 0 3px, color-mix(in srgb, var(--crit) 45%, var(--bg)) 3px 6px); }
 .state-pill.offboard { color: var(--crit); border-width: 1.5px; }
+.state-pill.unresolved { color: var(--warn); }
 .state-pill.unattributed { color: var(--on-crit); background: var(--crit); border-color: var(--crit); }
 .tile.offboard, .tile.offboard.backfill-only { background: var(--crit-tint); box-shadow: inset 0 3px var(--crit); }
 .tile.unattributed, .tile.unattributed.backfill-only { background: var(--crit-bg); box-shadow: inset 0 0 0 2px var(--crit); }
