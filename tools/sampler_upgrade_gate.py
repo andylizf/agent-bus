@@ -58,17 +58,18 @@ def crash_probe(build, runs):
         cli.main(["_upgrade-probe", *runs])
 
 
-def crash_install(board):
+def crash_install(board, *, before_flip=False):
     sys.path.insert(0, str(ROOT / "lib"))
     from agentbus import auto_upgrade, cli, core, runner, sampler_rollout
 
     def interrupt(*args):
-        record = core.read_private(sampler_rollout.record_path())
+        record = core.read_private(sampler_rollout.active_record_path())
         rc, out, err = runner.sysctl("stop", sampler_rollout.recovery_unit(record))
         assert rc == 0, out + err
         os._exit(71)
 
-    with patch.object(auto_upgrade, "confirm_manual", side_effect=interrupt):
+    owner, method = (cli, "flip") if before_flip else (auto_upgrade, "confirm_manual")
+    with patch.object(owner, method, side_effect=interrupt):
         cli.main(["_install", "--src", str(ROOT), "--board", board, "--prepare-sampler"])
 
 
@@ -206,11 +207,34 @@ def gate(previous, manual=None):
                     original_pin = core.load_conf()
                     command(*bus, "sampler", "--install-service", env=env)
                     original_unit = unit_file.read_bytes()
+                    original_inode = unit_file.stat().st_ino
                     entry = auto_upgrade.service_entry()
                     shutil.copyfile(previous / "bin" / "service-entry.py", entry)
                     alternate = str(root / "alternate-board")
                     command("bash", str(ROOT / "setup-board.sh"), alternate, core.HOST, "--gpus", "2", "--blocks", "3",
                             env=env)
+                    interrupted = subprocess.run((*args, "--crash-install", alternate, "--before-flip"), env=env,
+                                                 capture_output=True, text=True, timeout=90)
+                    assert interrupted.returncode == 71, interrupted
+                    trial_path = sampler_rollout.record_path(replacement=True)
+                    trial = core.read_private(trial_path)
+                    assert trial and Path(trial["marker"]).is_file()
+                    assert not sampler_rollout.record_path().exists()
+                    assert runner.build_root(core.BIN()) == old_build and core.load_conf() == original_pin
+                    assert unit_file.read_bytes() == original_unit and unit_file.stat().st_ino == original_inode
+                    candidate_pid = int(runner.unit_props(unit, "MainPID")["MainPID"])
+                    assert sampler.process_build(candidate_pid) != old_build
+                    # Execute the real installed v2.0.14 CLI, bypassing the shared launcher.
+                    assert "takeover was interrupted" in command(sys.executable, "-IB", str(Path(old_build, "bin", "bus")),
+                                                                 "_auto-upgrade-recover", env=env)
+                    assert not auto_upgrade.read_state().get("pending") and trial_path.exists()
+                    assert unit_file.read_bytes() == original_unit and unit_file.stat().st_ino == original_inode
+                    command(sys.executable, "-IB", str(ROOT / "bin" / "bus"), "_sampler-trial-recover", trial["token"],
+                            env=env)
+                    old_pid = int(runner.unit_props(unit, "MainPID")["MainPID"])
+                    assert sampler.process_build(old_pid) == old_build and enabled()
+                    assert not trial_path.exists() and not Path(trial["marker"]).exists()
+
                     interrupted = subprocess.run((*args, "--crash-install", alternate), env=env, capture_output=True,
                                                  text=True, timeout=90)
                     assert interrupted.returncode == 71, interrupted
@@ -223,7 +247,7 @@ def gate(previous, manual=None):
                     old_pid = runner.unit_props(unit, "MainPID")["MainPID"]
                     assert enabled() and unit_file.read_bytes() == original_unit
                     assert sampler.process_build(int(old_pid)) == old_build
-                    assert not sampler_rollout.record_path().exists() and not auto_upgrade.read_state().get("pending")
+                    assert not trial_path.exists() and not auto_upgrade.read_state().get("pending")
 
                     command("bash", str(ROOT / "bin" / "install.sh"), "--board", board, "--no-timer",
                             "--no-auto-upgrade", env=env)
@@ -239,7 +263,8 @@ def gate(previous, manual=None):
                     assert runner.unit_props(info["main_unit"], *fields) == before
                     release = json.loads(command(*bus, "release", rid, "--wait", "40", "--json", env=env))
                     assert release["released"], release
-                    print(json.dumps(dict(path="reinstall", interrupted_pin_restored=True, v2014_service_recovered=True,
+                    print(json.dumps(dict(path="reinstall", v2014_cli_preserved_unit=True,
+                                          interrupted_pin_restored=True, v2014_service_recovered=True,
                                           original_sampler_restored=True, new_sampler_after_restart=True,
                                           gpu_count=2, release=True)), flush=True)
                     return
@@ -351,13 +376,14 @@ if __name__ == "__main__":
     parser.add_argument("--fail", choices=("before", "after", "activation"), help=argparse.SUPPRESS)
     parser.add_argument("--crash-probe", nargs="+", help=argparse.SUPPRESS)
     parser.add_argument("--crash-install", help=argparse.SUPPRESS)
+    parser.add_argument("--before-flip", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--manual", choices=("upgrade", "install", "reinstall"), help="exercise a manual installation path")
     args = parser.parse_args()
     if args.crash_probe:
         crash_probe(Path(args.crash_probe[0]), args.crash_probe[1:])
     elif args.crash_install:
-        crash_install(args.crash_install)
+        crash_install(args.crash_install, before_flip=args.before_flip)
     elif args.transaction:
         transaction(args.previous.resolve(), fail=args.fail, interrupt_cleanup=args.interrupt_cleanup)
     else:

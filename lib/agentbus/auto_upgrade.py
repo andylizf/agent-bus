@@ -398,6 +398,8 @@ def confirm_manual(build, pending=None):
     state["manual_build"] = runner.build_id(build)
     if pending is not None:
         state["manual_trial"] = sampler_rollout.transaction(pending)
+        if pending.get("started_fallback"):
+            state["fallback_confirmed"] = pending["fallback_trial"]
         del state["pending"]
     core.write_private(state_file(), state)
     return state

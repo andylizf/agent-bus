@@ -477,6 +477,28 @@ class AutoUpgrade(unittest.TestCase):
         self.assertNotIn("pending", au.read_state())
         self.assertEqual(runner.build_root(core.BIN()), str(previous))
 
+    def test_second_fallback_install_preserves_first_guards_confirmation(self):
+        candidate = self.root / "builds" / "candidate"
+        (candidate / "bin").mkdir(parents=True)
+        (candidate / "bin" / "bus").touch()
+        nonces = []
+
+        def start(*args, trial, **kwargs):
+            self.assertEqual(au.read_state()["pending"]["fallback_trial"], trial)
+            nonces.append(trial)
+            return len(nonces) == 1  # Only the first install can take the singleton sampler lock.
+
+        with patch.object(runner, "user_manager_ok", return_value=False), \
+             patch.object(cli.sampler, "start_fallback", side_effect=start), patch.object(cli, "require_sampler"):
+            for _ in range(2):
+                with au.lock():
+                    cli.manual_cutover(str(candidate), 8)
+        first, second = nonces
+        self.assertNotEqual(first, second)
+        self.assertEqual(au.read_state()["manual_trial"]["commit"], second)
+        self.assertEqual(au.sampler_rollout.fallback_phase(first), "confirmed")
+        self.assertEqual(au.sampler_rollout.fallback_phase(second), "aborted")
+
     def test_doctor_with_partial_pending_journal(self):
         with au.lock():
             core.write_private(au.state_file(), {"pending": {"build": "candidate"}})

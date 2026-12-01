@@ -14,8 +14,14 @@ TRIAL_ENV = "AGENT_BUS_SAMPLER_TRIAL"
 FALLBACK_TRIAL_ENV = "AGENT_BUS_SAMPLER_FALLBACK_TRIAL"
 
 
-def record_path():
-    return Path(core.STATE(), "sampler-trial.json")
+def record_path(replacement=False):
+    # The previous CLI can recover the build switch while this journal protects its existing unit.
+    return Path(core.STATE(), "sampler-replacement.json" if replacement else "sampler-trial.json")
+
+
+def active_record_path():
+    replacement = record_path(replacement=True)
+    return replacement if replacement.exists() else record_path()
 
 
 def fallback_receipt(nonce):
@@ -31,7 +37,7 @@ def fallback_phase(nonce):
     if not locked:
         lock.release()
     state = auto_upgrade.read_state()
-    if (state.get("manual_trial") or {}).get("commit") == nonce:
+    if state.get("fallback_confirmed") == nonce:
         return "confirmed"
     pending = state.get("pending") or {}
     if locked and pending.get("fallback_trial") == nonce and not pending.get("failure"):
@@ -75,7 +81,7 @@ def service_state(name):
 
 
 def save(record):
-    core.write_private(record_path(), record)
+    core.write_private(record_path("replacement" in record), record)
 
 
 def file_state(path):
@@ -97,7 +103,11 @@ def invocation(props):
 
 
 def marker_content(record):
-    return f"[Service]\nEnvironment={TRIAL_ENV}={record['token']}\n"
+    service = ""
+    if "replacement" in record:
+        service = record["replacement"].split("\n[Service]\n", 1)[1].split("\n[Install]", 1)[0]
+        service = "ExecStart=\nEnvironment=\n" + service.rstrip() + "\n"
+    return f"[Service]\n{service}Environment={TRIAL_ENV}={record['token']}\n"
 
 
 def add_marker(record):
@@ -152,11 +162,6 @@ def schedule_recovery(record, bus):
         raise Refused(f"cannot schedule sampler trial cleanup: {out.strip()}")
 
 
-def backup_path(record):
-    path = Path(record["file"])
-    return path.with_name(f".{path.name}.rollback-{record['token']}")
-
-
 def stage_unit(record, content):
     unit = Path(record["file"])
     unit.parent.mkdir(parents=True, exist_ok=True)
@@ -165,22 +170,11 @@ def stage_unit(record, content):
         with tmp.open("x") as stream:
             stream.write(content)
             metadata = os.fstat(stream.fileno())
-        previous = record.get("previous_identity")
-        if previous is not None:
-            backup = backup_path(record)
-            os.link(unit, backup)
-            if file_state(backup) != (previous, record["original"]):
-                raise Refused("sampler unit changed before backup")
         record.update(identity=[metadata.st_dev, metadata.st_ino], staged=content)
         save(record)
-        if previous is None:
-            os.link(tmp, unit)  # A file installed independently during the trial belongs to its owner.
-            record["created"] = True
-            save(record)
-        else:
-            if file_state(unit) != (previous, record["original"]):
-                raise Refused("sampler unit changed before replacement")
-            os.replace(tmp, unit)
+        os.link(tmp, unit)  # A file installed independently during the trial belongs to its owner.
+        record["created"] = True
+        save(record)
     finally:
         tmp.unlink(missing_ok=True)
     ctl("daemon-reload")
@@ -189,8 +183,9 @@ def stage_unit(record, content):
 def start(pending, bus, unit, content):
     from . import auto_upgrade
 
-    if record_path().exists():
-        previous = core.read_private(record_path())
+    journal = active_record_path()
+    if journal.exists():
+        previous = core.read_private(journal)
         if (not previous or previous.get("host") != core.HOST
                 or previous.get("transaction") == transaction(pending)):
             raise Refused("a sampler trial is still being finalized")
@@ -210,7 +205,7 @@ def start(pending, bus, unit, content):
     if pending.get("manual"):
         record["enable_on_success"] = True
         if identity is not None and original != content:
-            record["previous_identity"] = identity
+            record.update(replacement=content, bus=bus)
     save(record)
     # Older upgraders cannot restore this service themselves. The helper starts before any unit mutation
     # and waits on the upgrade lock until rollback has handed the runs to the previous readers.
@@ -218,10 +213,10 @@ def start(pending, bus, unit, content):
         recovery = pending.get("recovery")
         schedule_recovery(record, os.path.join(recovery, "bin", "bus") if recovery else bus)
     except Refused:
-        record_path().unlink(missing_ok=True)
+        record_path("replacement" in record).unlink(missing_ok=True)
         raise
-    replacing = "previous_identity" in record
-    if identity is None or replacing:
+    replacing = "replacement" in record
+    if identity is None:
         stage_unit(record, content)
     current = service_state(name)
     if not matches_file(record) or not matches_fragment(record, current):
@@ -277,40 +272,58 @@ def stop_trial_invocation(name, expected):
     return current
 
 
-def discard_backup(record):
-    backup = backup_path(record)
-    if file_state(backup) == (record["previous_identity"], record["original"]):
-        backup.unlink()
-
-
 def restore_replacement(record):
-    name, path = record["name"], Path(record["file"])
-    previous = record["previous_identity"], record["original"]
+    name = record["name"]
     current = service_state(name)
-    if record.get("staged") is not None and matches_file(record):
-        if not matches_fragment(record, current) or current.get("Job"):
-            raise Refused("sampler unit changed during recovery")
-        old_invocation = invocation(record["before"])
-        if not stopped(current) and (not old_invocation or invocation(current) != old_invocation):
-            expected = invocation(current)
-            if "marker" not in record or marked_invocation(record, current) != expected:
-                raise Refused("cannot identify the replacement sampler invocation")
-            current = stop_trial_invocation(name, expected)
-            if not stopped(current):
-                raise Refused("replacement sampler is still running")
-        if record.get("linked") and current["LoadState"] != "not-found":
-            ctl("disable", "--runtime", name)
-        backup = backup_path(record)
-        if file_state(backup) != previous or not matches_file(record):
-            raise Refused("sampler unit or its backup changed during recovery")
-        os.replace(backup, path)
-    elif file_state(path) != previous:
-        raise Refused("cannot restore the original sampler unit")
-    discard_backup(record)
-    ctl("daemon-reload")
+    if not matches_fragment(record, current) or not matches_file(record) or current.get("Job"):
+        raise Refused("sampler unit changed during recovery")
     remove_marker(record)
+    current = service_state(name)
+    if current.get("Job"):
+        raise Refused("sampler trial is still settling")
+    if "marker" in record and not stopped(current) and invocation(current) != invocation(record["before"]):
+        trial = marked_invocation(record, current)
+        if trial:
+            current = stop_trial_invocation(name, trial)
+            if not stopped(current):
+                raise Refused("trial sampler is still running")
+    if record.get("linked") and stopped(current) and current["LoadState"] != "not-found":
+        ctl("disable", "--runtime", name)
     if record["before"].get("ActiveState") == "active" and stopped(service_state(name)):
         ctl("start", name)
+
+
+def install_replacement(record):
+    from . import sampler
+
+    path = Path(record["file"])
+    if matches_file(record):
+        tmp = path.with_name(f".{path.name}.trial-{record['token']}-{secrets.token_hex(4)}")
+        try:
+            stream = tmp.open("x")
+        except FileExistsError:
+            raise Refused("sampler replacement staging file already exists") from None
+        try:
+            with stream:
+                stream.write(record["replacement"])
+                metadata = os.fstat(stream.fileno())
+            record["installed_identity"] = [metadata.st_dev, metadata.st_ino]
+            save(record)
+            if not matches_file(record):
+                raise Refused("sampler unit changed before the confirmed replacement")
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    elif file_state(path) != (record.get("installed_identity"), record["replacement"]):
+        raise Refused("sampler unit changed before finalizing the confirmed replacement")
+    remove_marker(record)
+    ctl("enable", record["file"])
+    current = service_state(record["name"])
+    if sampler.process_build(int(current.get("MainPID") or 0)) != runner.build_root(record["bus"]):
+        ctl("restart", "--no-block", record["name"])
+        return True
+    return False
 
 
 def rollback_unit(record):
@@ -351,9 +364,12 @@ def rollback_unit(record):
 
 def finish(record, *, success):
     started = False
-    replacing = "previous_identity" in record
-    if replacing and not success:
-        restore_replacement(record)
+    replacing = "replacement" in record
+    if replacing:
+        if success:
+            started = install_replacement(record)
+        else:
+            restore_replacement(record)
     elif matches_file(record):
         if not success:
             if any(record.get(key) for key in ("staged", "linked", "invocation", "marker")):
@@ -364,25 +380,23 @@ def finish(record, *, success):
             if current.get("ActiveState") in ("inactive", "failed") and matches_file(record):
                 ctl("start", "--no-block", record["name"])
                 started = True
-            if replacing:
-                discard_backup(record)
     # Reload even if a prior cleanup unlinked the file before being interrupted.
     if not success and record.get("staged") is not None and not Path(record["file"]).exists():
         ctl("daemon-reload")
-    if not replacing or success:
+    if not replacing:
         remove_marker(record)
-    record_path().unlink(missing_ok=True)
+    record_path(replacing).unlink(missing_ok=True)
     return started
 
 
 def rollback(pending):
-    record = core.read_private(record_path())
+    record = core.read_private(active_record_path())
     if record and record.get("host") == core.HOST and record.get("transaction") == transaction(pending):
         finish(record, success=False)
 
 
 def complete(pending):
-    record = core.read_private(record_path())
+    record = core.read_private(active_record_path())
     if record and record.get("host") == core.HOST and record.get("transaction") == transaction(pending):
         finish(record, success=True)
 
@@ -396,7 +410,7 @@ def confirmed(trial, state):
 
 def resume():
     """Recover on ordinary startup without waiting on an upgrader or a supervisor takeover."""
-    if not record_path().exists():
+    if not active_record_path().exists():
         return False
     from . import auto_upgrade
 
@@ -404,7 +418,7 @@ def resume():
     if not lock.acquire():
         return False
     try:
-        record = core.read_private(record_path())
+        record = core.read_private(active_record_path())
         if not record or record.get("host") != core.HOST:
             return False
         state = auto_upgrade.read_state()
@@ -430,7 +444,8 @@ def recover(token):
     lock = auto_upgrade.lock()
     lock.timeout = auto_upgrade.SERVICE_TIMEOUT_S
     with lock:
-        record = core.read_private(record_path())
+        path = active_record_path()
+        record = core.read_private(path)
         if not record or record.get("token") != token or record.get("host") != core.HOST:
             return
         trial = record["transaction"]
@@ -438,7 +453,7 @@ def recover(token):
         pending = state.get("pending")
         if pending and transaction(pending) == trial:
             auto_upgrade.settle(cli.flip)
-            if not record_path().exists():
+            if not path.exists():
                 return
             state = auto_upgrade.read_state()
             if state.get("pending"):

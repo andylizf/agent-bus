@@ -255,7 +255,7 @@ def start_fallback(bus, *, trial=None, guard_bus=None):
     """Start the same singleton across fallback supervisors. The child inherits the locked descriptor."""
     fd = _lock()
     if fd is None:
-        return
+        return False
     try:
         log = os.open(private_dir(local_dir()) / "sampler.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND |
                       os.O_NOFOLLOW, 0o600)
@@ -268,6 +268,7 @@ def start_fallback(bus, *, trial=None, guard_bus=None):
             subprocess.Popen([sys.executable, "-IB", guard_bus or bus, "sampler", "--guard-fd", str(fd)],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
                              pass_fds=(fd,), env=env)
+            return True
         finally:
             os.close(log)
     finally:

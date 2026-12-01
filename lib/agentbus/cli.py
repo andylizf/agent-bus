@@ -530,8 +530,9 @@ def manual_cutover(build, count=None, conf=None):
         if systemd:
             prepare_sampler(pending, bus, count)
         else:
-            sampler.start_fallback(bus, trial=pending["fallback_trial"],
-                                   guard_bus=os.path.join(pending["recovery"], "bin", "bus"))
+            if sampler.start_fallback(bus, trial=pending["fallback_trial"],
+                                      guard_bus=os.path.join(pending["recovery"], "bin", "bus")):
+                pending["started_fallback"] = True
             require_sampler(bus, count, start=False, systemd=False, wait=18)
         flip(build)
         auto_upgrade.wait_for_takeover(pending["build"], active)
