@@ -26,7 +26,11 @@ def cleanup(sysctl, prefix, sampler_unit=None):
     if sampler_unit is not None:
         if sampler_unit != prefix + "-sampler.service":
             raise ValueError(f"unexpected gate sampler unit {sampler_unit}")
+        sysctl("disable", sampler_unit)
         sysctl("--runtime", "disable", sampler_unit)
+        _, state, _ = sysctl("is-enabled", sampler_unit)
+        if state.strip() in ("enabled", "enabled-runtime", "linked", "linked-runtime"):
+            raise RuntimeError(f"gate sampler still enabled or linked: {sampler_unit} ({state.strip()})")
     for unit in units("--failed"):
         request("reset-failed", unit)
     for unit in units("--all"):

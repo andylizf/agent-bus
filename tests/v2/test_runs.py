@@ -1,7 +1,7 @@
 """Runs as systemd units: the supervisor, requests, classes and bookings, admission, verified release, adoption and
 hot update (design 3.3-3.8, 4.1-4.3). Needs a systemd user manager with cgroup delegation (the Rocky 9 container in
 tests/container, or the GPU host); every unit is named with a test prefix and removed after."""
-import json, os, secrets, shlex, shutil, signal, subprocess, sys, time, unittest
+import json, os, secrets, shutil, signal, subprocess, sys, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -588,18 +588,11 @@ printf '%s\\n' "$event" >> "{events}"
             path = self.tmp / unit
             _, content = cli.sampler_service_unit(os.path.realpath(self.entry_point()))
             path.write_text(content)
-            systemctl = shlex.quote(shutil.which("systemctl"))
-            wrapper = self.tmp / "systemctl"
-            wrapper.write_text("#!/bin/sh\n"
-                               f'if [ "$1" = --user ] && [ "$2" = enable ] && [ "$3" = {shlex.quote(str(path))} ]; then\n'
-                               f'  exec {systemctl} --user --runtime enable "$3"\nfi\n'
-                               f'exec {systemctl} "$@"\n')
-            wrapper.chmod(0o700)
-            self.env["PATH"] = str(self.tmp) + os.pathsep + self.env["PATH"]
             runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{core.UID}")
             drop_in = runtime / "systemd" / "user" / (unit + ".d")
 
             def cleanup_sampler():
+                runner.sysctl("disable", "--now", unit)
                 runner.sysctl("--runtime", "disable", "--now", unit)
                 for marker in drop_in.glob("90-trial-*.conf"):
                     marker.unlink()

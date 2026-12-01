@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import helpers
-from agentbus import auto_upgrade, core, runner, sampler_rollout as rollout
+from agentbus import auto_upgrade, core, runner, sampler, sampler_rollout as rollout
 
 
 class SamplerRollout(unittest.TestCase):
@@ -166,3 +166,54 @@ class SamplerRollout(unittest.TestCase):
         schedule.assert_called_once_with(record, runner.own_bus())
         self.assertTrue(rollout.record_path().exists())
         self.ctl.assert_not_called()
+
+    def test_reused_active_sampler_rolls_back_to_disabled_without_stopping(self):
+        pending = dict(self.pending, manual=True)
+        self.path.write_text("candidate")
+        before = rollout.file_state(self.path)
+        current = dict(self.active, UnitFileState="disabled", MainPID="123")
+        self.patch(rollout, "service_state", side_effect=lambda name: dict(current))
+        self.patch(rollout, "schedule_recovery")
+        self.patch(sampler, "process_build", return_value="/new")
+        enabling_fails = False
+
+        def command(*args):
+            if args[0] == "enable":
+                current["UnitFileState"] = "enabled"
+                if enabling_fails:
+                    raise core.Refused("enable reported a partial failure")
+            elif args[0] == "disable":
+                current["UnitFileState"] = "disabled"
+            elif args == ("show", "default.target", "-pWants", "--value"):
+                return self.path.name
+
+        self.ctl.side_effect = command
+        journal = rollout.record_path(manual=True)
+        for enabling_fails in (True, False):
+            with self.subTest(enabling_fails=enabling_fails):
+                rollout.start(pending, "/new/bin/bus", self.path, "candidate")
+                record = core.read_private(journal)
+                self.assertTrue(record["reused"])
+                self.assertEqual(record["before"]["UnitFileState"], "disabled")
+                self.assertNotIn("marker", record)
+                if enabling_fails:
+                    with self.assertRaisesRegex(core.Refused, "enable reported a partial failure"):
+                        rollout.finalize(pending)
+                else:
+                    rollout.finalize(pending)
+                self.assertEqual(current["UnitFileState"], "enabled")
+                rollout.rollback(pending)
+                self.assertEqual(current, dict(self.active, UnitFileState="disabled", MainPID="123"))
+                self.assertEqual(rollout.file_state(self.path), before)
+                self.assertFalse(journal.exists())
+        self.stop.assert_not_called()
+
+    def test_finalization_cannot_accept_runtime_only_enablement(self):
+        pending = dict(self.pending, manual=True)
+        self.path.write_text("candidate")
+        self.patch(rollout, "service_state", return_value=dict(self.active, UnitFileState="enabled-runtime"))
+        self.patch(rollout, "schedule_recovery")
+        rollout.start(pending, "/new/bin/bus", self.path, "candidate")
+        with self.assertRaisesRegex(core.Refused, "permanent sampler unit could not be verified"):
+            rollout.finalize(pending)
+        self.ctl.assert_called_once_with("enable", str(self.path.resolve()))

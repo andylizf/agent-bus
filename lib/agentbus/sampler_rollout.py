@@ -68,6 +68,7 @@ def ctl(*args):
     rc, stdout, stderr = runner.sysctl(*args, timeout=8)
     if rc:
         raise Refused(f"sampler service: {stderr.strip() or stdout.strip()}")
+    return stdout
 
 
 def service_state(name):
@@ -206,6 +207,8 @@ def start(pending, bus, unit, content):
         record.update(manual=True, bus=bus)
         if identity is not None and original != content:
             record["replacement"] = content
+        elif identity is not None and before["ActiveState"] == "active":
+            record["reused"] = True
     save(record)
     # Older upgraders cannot restore this service themselves. The helper starts before any unit mutation
     # and waits on the upgrade lock until rollback has handed the runs to the previous readers.
@@ -227,6 +230,7 @@ def start(pending, bus, unit, content):
         save(record)
     if (replacing or before.get("ActiveState") == current.get("ActiveState") == "inactive"
             or (pending.get("manual") and stopped(current))):
+        record.pop("reused", None)
         add_marker(record)
         ctl("restart" if replacing and not stopped(current) else "start", name)
         started = service_state(name)
@@ -300,6 +304,8 @@ def restore_enablement(record):
     if before in ("linked", "linked-runtime") and service_state(name).get("UnitFileState") != before:
         scope = ("--runtime",) if before == "linked-runtime" else ()
         ctl("link", *scope, record["file"])
+    elif before == "enabled-runtime" and service_state(name).get("UnitFileState") != before:
+        ctl("enable", "--runtime", record["file"])
 
 
 def restore_replacement(record):
@@ -371,6 +377,9 @@ def rollback_unit(record):
     expected = record.get("invocation")
     current = service_state(name)
     if not matches_fragment(record, current):
+        return
+    if record.get("reused"):
+        restore_enablement(record)
         return
     if current.get("Job") and not expected:
         raise Refused("sampler trial activation is still queued")
@@ -452,16 +461,16 @@ def finalize(pending):
     remove_marker(record)
     name = record["name"]
     current = service_state(name)
-    enabled = ("enabled", "enabled-runtime")
-    if current.get("UnitFileState") not in enabled:
+    if current.get("UnitFileState") != "enabled":
         record["enable_attempted"] = True
         save(record)
         ctl("enable", record["file"])
         current = service_state(name)
-    if (current.get("UnitFileState") not in enabled or current["LoadState"] != "loaded"
+    if (current.get("UnitFileState") != "enabled" or current["LoadState"] != "loaded"
             or not matches_fragment(record, current) or not current.get("FragmentPath")
             or not (matches_replacement(record) if replacing else matches_file(record))
-            or ("marker" in record and Path(record["marker"]).exists())):
+            or ("marker" in record and Path(record["marker"]).exists())
+            or name not in ctl("show", "default.target", "-pWants", "--value").split()):
         raise Refused("permanent sampler unit could not be verified")
     if sampler.process_build(int(current.get("MainPID") or 0)) != runner.build_root(record["bus"]):
         ctl("restart", name)

@@ -6,7 +6,6 @@ import errno
 import json
 import os
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -89,14 +88,17 @@ def crash_install(board, *, before_flip=False, fault=None):
 
         with patch.object(os, "replace", side_effect=fail_unit_write):
             return cli.main(install)
-    if fault == "verify":
+    if fault in ("verify", "verify-reused"):
         finalize = sampler_rollout.finalize
 
         def fail_after_write(pending):
             finalize(pending)
             record = check_finalization()
-            assert sampler_rollout.matches_replacement(record)
-            assert sampler_rollout.backup_path(record).is_file() and not Path(record["marker"]).exists()
+            if fault == "verify-reused":
+                assert record["reused"] and sampler_rollout.matches_file(record) and "marker" not in record
+            else:
+                assert sampler_rollout.matches_replacement(record)
+                assert sampler_rollout.backup_path(record).is_file() and not Path(record["marker"]).exists()
             raise core.Refused("injected permanent sampler unit verification failure")
 
         with patch.object(sampler_rollout, "finalize", side_effect=fail_after_write):
@@ -175,15 +177,8 @@ def gate(previous, manual=None):
         set_driver(spec, gpus)
         xdg = home / ".config"
         unit_file = xdg / "systemd" / "user" / f"{prefix}-sampler.service"
-        wrapper = root / "systemctl"
-        systemctl = shlex.quote(shutil.which("systemctl"))
-        wrapper.write_text("#!/bin/sh\n"
-                           f'if [ "$1" = --user ] && [ "$2" = enable ] && [ "$3" = {shlex.quote(str(unit_file))} ]; then\n'
-                           f'  exec {systemctl} --user --runtime enable "$3"\nfi\n'
-                           f'exec {systemctl} "$@"\n')
-        wrapper.chmod(0o700)
         env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BUS_")}
-        env.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg), PATH=f"{root}:{env['PATH']}",
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg),
                    AGENT_BUS_CONFIG=str(root / "config"), AGENT_BUS_STATE=str(root / "state"),
                    AGENT_BUS_BIN=str(root / "bin" / "bus"), AGENT_BUS_BUILDS=str(root / "builds"),
                    AGENT_BUS_SAMPLE_DIR=str(root / "sample"), AGENT_BUS_UNIT_PREFIX=prefix,
@@ -208,7 +203,9 @@ def gate(previous, manual=None):
                 unit = cli.sampler_service_name()
 
                 def enabled():
-                    return runner.sysctl("is-enabled", unit)[1].strip() in ("enabled", "enabled-runtime")
+                    state = runner.unit_props(unit, "UnitFileState").get("UnitFileState")
+                    wants = runner.unit_props("default.target", "Wants").get("Wants", "")
+                    return state == "enabled" and unit in wants.split()
 
                 def fail_trial(when):
                     set_driver(spec, [] if when == "before" else gpus)
@@ -299,8 +296,9 @@ def gate(previous, manual=None):
                         assert not list(unit_file.parent.glob(f".{unit_file.name}.rollback-*"))
                         assert not runner.unit_props(unit, "DropInPaths")["DropInPaths"]
 
-                    command("bash", str(ROOT / "bin" / "install.sh"), "--board", board, "--no-timer",
-                            "--no-auto-upgrade", env=env)
+                    install = ("bash", str(ROOT / "bin" / "install.sh"), "--board", board, "--no-timer",
+                               "--no-auto-upgrade")
+                    command(*install, env=env)
                     new_build = runner.build_root(core.BIN())
                     assert new_build != old_build and enabled() and str(new_build).encode() in unit_file.read_bytes()
                     rc, out, err = runner.sysctl("restart", unit)
@@ -310,6 +308,25 @@ def gate(previous, manual=None):
                     snapshot = wait_for(lambda: (s if (s := sampler.read()) and s["pid"] == pid else None),
                                         "new build sample after explicit restart")
                     assert set(sampler.index(snapshot)) == {0, 1}
+
+                    # Keep the writer running with its unit linked for discovery and disabled for startup.
+                    command("systemctl", "--user", "disable", unit, env=env)
+                    command("systemctl", "--user", "link", "--runtime", str(unit_file), env=env)
+                    reused = runner.unit_props(unit, *fields, "ActiveState", "UnitFileState")
+                    assert reused["ActiveState"] == "active" and reused["UnitFileState"] == "linked-runtime", reused
+                    reused_file = sampler_rollout.file_state(unit_file)
+                    rejected = subprocess.run((*args, "--crash-install", board, "--install-fault", "verify-reused"),
+                                              env=env, capture_output=True, text=True, timeout=90)
+                    assert rejected.returncode == 1 and "injected permanent sampler unit verification failure" in rejected.stderr, rejected
+                    assert not auto_upgrade.read_state().get("pending") and not trial_path.exists()
+                    assert runner.unit_props(unit, *fields, "ActiveState", "UnitFileState") == reused
+                    assert sampler_rollout.file_state(unit_file) == reused_file
+
+                    command("systemctl", "--user", "enable", "--runtime", str(unit_file), env=env)
+                    assert runner.unit_props(unit, "UnitFileState")["UnitFileState"] == "enabled-runtime"
+                    command(*install, env=env)
+                    assert enabled() and runner.unit_props(unit, *fields) == {k: reused[k] for k in fields}
+
                     assert runner.unit_props(info["main_unit"], *fields) == before
                     release = json.loads(command(*bus, "release", rid, "--wait", "40", "--json", env=env))
                     assert release["released"], release
@@ -317,6 +334,7 @@ def gate(previous, manual=None):
                                           interrupted_pin_restored=True, v2014_service_recovered=True,
                                           original_sampler_restored=True, new_sampler_after_restart=True,
                                           finalize_failure_rollbacks=["write", "verify"],
+                                          reused_writer_preserved=True, runtime_promoted=True,
                                           gpu_count=2, release=True)), flush=True)
                     return
 
@@ -377,7 +395,7 @@ def gate(previous, manual=None):
                     "ActiveState": "active", "MainPID": str(live["pid"])}
                 assert enabled() and unit_file.read_bytes() == original
 
-                runner.sysctl("disable", "--runtime", "--now", unit)
+                runner.sysctl("disable", "--now", unit)
                 assert not enabled() and unit_file.read_bytes() == original
                 fail_trial("after")
                 stopped_writer()
@@ -428,7 +446,7 @@ if __name__ == "__main__":
     parser.add_argument("--crash-probe", nargs="+", help=argparse.SUPPRESS)
     parser.add_argument("--crash-install", help=argparse.SUPPRESS)
     parser.add_argument("--before-flip", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--install-fault", choices=("write", "verify"), help=argparse.SUPPRESS)
+    parser.add_argument("--install-fault", choices=("write", "verify", "verify-reused"), help=argparse.SUPPRESS)
     parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--manual", choices=("upgrade", "install", "reinstall"), help="exercise a manual installation path")
     args = parser.parse_args()
