@@ -57,13 +57,20 @@ def gpu_view():
     for gpu in (sample or {}).get("gpus", []):
         models.add((gpu["model"].removeprefix("NVIDIA ").split() or ["GPU"])[0])
         users = {}
+        exited_count = exited_mb = 0
         for proc in gpu["procs"]:
-            uid = sampler.process_uid(proc)
+            uid = None if proc.get("exited") else sampler.process_uid(proc)
+            if uid is None and sampler.process_exited(proc, sample["boot_id"]):
+                exited_count += 1
+                exited_mb += proc["mem"] or 0
+                continue
             user = lab_user(core.owner_name(uid) if uid is not None else None)
             users[user] = users.get(user, 0) + (proc["mem"] or 0)
         gpus.append(dict(gpu=gpu["index"], mem_mb=gpu["mem_used"] or 0, total_mb=gpu["mem_total"] or 0,
                          util=gpu["util"], users=users, available=gpu["state"] == "ok",
                          unattributed=bool(sampler.unattributed(gpu)), source=sample["source"]))
+        if exited_count:
+            gpus[-1]["exited"] = dict(count=exited_count, mem_mb=exited_mb)
     model = models.pop() if len(models) == 1 else "GPU"
     return model, gpus
 
@@ -172,6 +179,8 @@ def public_feed(data):
                          util=gpu["util"], users=users, available=gpu["available"]))
         if gpu.get("source"):
             gpus[-1].update(source=gpu["source"], unattributed=gpu["unattributed"])
+        if gpu.get("exited"):
+            gpus[-1]["exited"] = gpu["exited"]
     entries = [dict(user=netid(entry["user"]), gpus=entry["gpus"], started=entry["started"], until=entry["until"],
                     state=entry["state"], kind="scheduled" if entry["protected"] else "backfill")
                for entry in data["entries"]]

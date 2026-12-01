@@ -98,6 +98,20 @@ test("a GPU in use with no owner is never Free", () => {
   assert.match(calendar, /class="blk unreg unknown/);
 });
 
+test("exited processes keep a GPU busy while live unknown owners still warn", () => {
+  const data = reading();
+  data.entries = [];
+  data.bookings = [];
+  const exited = { count: 1, mem_mb: 12 };
+  data.gpus = [{ ...gpu(0, 0, 0, {}), exited }, { ...gpu(1, 0, 0, { "Unknown user": 20 }), exited }];
+  const { tiles, summary } = render(data);
+  assert.match(tiles[0], /In use · process exited/);
+  assert.match(tiles[0], /Exited process/);
+  assert.doesNotMatch(tiles[0], /Owner unknown/);
+  assert.match(tiles[1], /Owner unknown/);
+  assert.match(summary, /<b>0<\/b> of 2 free/);
+});
+
 test("mixed known and unknown use keeps the known user on board", () => {
   const data = reading();
   data.gpus[1].users["Unknown user"] = 4800;

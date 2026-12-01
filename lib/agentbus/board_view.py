@@ -63,7 +63,7 @@ OCCUPANT_WARNINGS = {"off": "Not on board", "unknown": "Owner unknown", "unresol
 
 
 def in_use(g):
-    return bool(g["users"]) or g["mem_mb"] > IN_USE_MB or (g["util"] or 0) > 0
+    return bool(g["users"] or g.get("exited")) or g["mem_mb"] > IN_USE_MB or (g["util"] or 0) > 0
 
 
 def gpu_status(g, entries):
@@ -76,6 +76,8 @@ def gpu_status(g, entries):
         return ("claimed", "Claimed") if entries else ("free", "Free")
     named = [u for u in g["users"] if u != UNKNOWN]
     if not named:
+        if not g["users"] and g.get("exited"):
+            return "busy", "In use · process exited"
         return "unattributed", "In use, owner unknown"
     kinds = {occupant_kind(u, entries) for u in named}
     if "off" in kinds:
@@ -132,6 +134,8 @@ def tile(g, entries, slot, usage, now, span_s):
     active = [e for e in mine if e["state"] != "needs-reconcile"]
     state, label = gpu_status(g, mine)
     total = g["total_mb"]
+    exited = g.get("exited")
+    exited_mb = exited["mem_mb"] if exited else 0
     segs = []
     if total:
         for u, mb in occ:
@@ -139,7 +143,10 @@ def tile(g, entries, slot, usage, now, span_s):
                 colour = "var(--crit)" if u == UNKNOWN else f"var(--u{slot[u]})"
                 segs.append(f'<span class="seg {occupant_kind(u, mine)}" style="width:{100 * mb / total:.2f}%;--c:{colour}" '
                             f'title="{esc(u)}: {gib(mb):.1f} GiB"></span>')
-        listed = sum(mb for _, mb in occ)
+        if exited_mb:
+            segs.append(f'<span class="seg" style="width:{100 * exited_mb / total:.2f}%;--c:var(--muted)" '
+                        f'title="Exited process: {gib(exited_mb):.1f} GiB"></span>')
+        listed = sum(mb for _, mb in occ) + exited_mb
         if state == "unattributed" and g["mem_mb"] - listed > IN_USE_MB:
             segs.append(f'<span class="seg unknown" style="width:{100 * (g["mem_mb"] - listed) / total:.2f}%;--c:var(--crit)" '
                         f'title="No process listed: {gib(g["mem_mb"] - listed):.1f} GiB"></span>')
@@ -154,6 +161,10 @@ def tile(g, entries, slot, usage, now, span_s):
     if state == "unattributed" and not occ:
         who.append('<li class="who unknown"><span class="dot" style="--c:var(--crit)"></span>'
                    '<span class="name">No process listed</span><span class="flag">Owner unknown</span></li>')
+    if exited:
+        count = exited["count"]
+        name = "Exited process" if count == 1 else f"{count} exited processes"
+        who.append(f'<li class="who"><span class="name">{name}</span></li>')
     tasks = []
     for e in sorted(active, key=lambda entry: not entry["protected"]):
         kind = e["class"]
@@ -247,7 +258,7 @@ def calendar(data, slot, now):
             if label:
                 rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600,
                                            user=u, label=label, mb=mb))
-        if g["available"] and in_use(g) and not g["users"]:
+        if g["available"] and gpu_status(g, entries)[0] == "unattributed" and not g["users"]:
             rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600, user=UNKNOWN,
                                        label=OCCUPANT_WARNINGS["unknown"], mb=g["mem_mb"]))
     # Use without a verified run is observed at now. Its faded label reserves drawing space only.

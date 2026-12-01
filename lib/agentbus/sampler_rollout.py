@@ -11,10 +11,47 @@ from . import core, runner
 from .core import Refused
 
 TRIAL_ENV = "AGENT_BUS_SAMPLER_TRIAL"
+FALLBACK_TRIAL_ENV = "AGENT_BUS_SAMPLER_FALLBACK_TRIAL"
 
 
 def record_path():
     return Path(core.STATE(), "sampler-trial.json")
+
+
+def fallback_receipt(nonce):
+    return Path(core.STATE(), f"sampler-fallback-{nonce}.json")
+
+
+def fallback_phase(nonce):
+    from . import auto_upgrade
+
+    # A fallback install has no timer. Its guard also exits when the installer dies.
+    lock = auto_upgrade.lock()
+    locked = not lock.acquire()
+    if not locked:
+        lock.release()
+    state = auto_upgrade.read_state()
+    if (state.get("manual_trial") or {}).get("commit") == nonce:
+        return "confirmed"
+    pending = state.get("pending") or {}
+    if locked and pending.get("fallback_trial") == nonce and not pending.get("failure"):
+        return "pending"
+    return "aborted"
+
+
+def wait_fallback_exit(pending):
+    nonce = pending.get("fallback_trial")
+    if not nonce:
+        return
+    receipt = fallback_receipt(nonce)
+    deadline = time.monotonic() + 8
+    while receipt.exists():
+        if core.identity_gone(core.read_private(receipt)):
+            receipt.unlink(missing_ok=True)
+            break
+        if time.monotonic() >= deadline:
+            raise Refused("fallback sampler trial is still stopping")
+        time.sleep(0.1)
 
 
 def transaction(pending):
@@ -115,6 +152,40 @@ def schedule_recovery(record, bus):
         raise Refused(f"cannot schedule sampler trial cleanup: {out.strip()}")
 
 
+def backup_path(record):
+    path = Path(record["file"])
+    return path.with_name(f".{path.name}.rollback-{record['token']}")
+
+
+def stage_unit(record, content):
+    unit = Path(record["file"])
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    tmp = unit.with_name(unit.name + ".trial-" + record["token"])
+    try:
+        with tmp.open("x") as stream:
+            stream.write(content)
+            metadata = os.fstat(stream.fileno())
+        previous = record.get("previous_identity")
+        if previous is not None:
+            backup = backup_path(record)
+            os.link(unit, backup)
+            if file_state(backup) != (previous, record["original"]):
+                raise Refused("sampler unit changed before backup")
+        record.update(identity=[metadata.st_dev, metadata.st_ino], staged=content)
+        save(record)
+        if previous is None:
+            os.link(tmp, unit)  # A file installed independently during the trial belongs to its owner.
+            record["created"] = True
+            save(record)
+        else:
+            if file_state(unit) != (previous, record["original"]):
+                raise Refused("sampler unit changed before replacement")
+            os.replace(tmp, unit)
+    finally:
+        tmp.unlink(missing_ok=True)
+    ctl("daemon-reload")
+
+
 def start(pending, bus, unit, content):
     from . import auto_upgrade
 
@@ -136,29 +207,22 @@ def start(pending, bus, unit, content):
     record = dict(transaction=transaction(pending), host=core.HOST, name=name, file=str(existing),
                   before=before, original=original, identity=identity,
                   token=secrets.token_hex(6))
+    if pending.get("manual"):
+        record["enable_on_success"] = True
+        if identity is not None and original != content:
+            record["previous_identity"] = identity
     save(record)
     # Older upgraders cannot restore this service themselves. The helper starts before any unit mutation
     # and waits on the upgrade lock until rollback has handed the runs to the previous readers.
     try:
-        schedule_recovery(record, bus)
+        recovery = pending.get("recovery")
+        schedule_recovery(record, os.path.join(recovery, "bin", "bus") if recovery else bus)
     except Refused:
         record_path().unlink(missing_ok=True)
         raise
-    if identity is None:
-        unit.parent.mkdir(parents=True, exist_ok=True)
-        tmp = unit.with_name(unit.name + ".trial-" + record["token"])
-        try:
-            with tmp.open("x") as stream:
-                stream.write(content)
-                stat = os.fstat(stream.fileno())
-            record.update(identity=[stat.st_dev, stat.st_ino], staged=content)
-            save(record)
-            os.link(tmp, unit)  # A file installed independently during the trial belongs to its owner.
-            record["created"] = True
-            save(record)
-        finally:
-            tmp.unlink(missing_ok=True)
-        ctl("daemon-reload")
+    replacing = "previous_identity" in record
+    if identity is None or replacing:
+        stage_unit(record, content)
     current = service_state(name)
     if not matches_file(record) or not matches_fragment(record, current):
         raise Refused("sampler unit changed during the trial")
@@ -166,9 +230,10 @@ def start(pending, bus, unit, content):
         ctl("link", "--runtime", str(existing))
         record["linked"] = True
         save(record)
-    if before.get("ActiveState") == current.get("ActiveState") == "inactive":
+    if (replacing or before.get("ActiveState") == current.get("ActiveState") == "inactive"
+            or (pending.get("manual") and stopped(current))):
         add_marker(record)
-        ctl("start", name)
+        ctl("restart" if replacing and not stopped(current) else "start", name)
         started = service_state(name)
         if not matches_file(record) or not started.get("FragmentPath") or not matches_fragment(record, started):
             raise Refused(f"cannot identify the sampler invocation started by the trial: {started}")
@@ -176,7 +241,8 @@ def start(pending, bus, unit, content):
         if not record["invocation"]:
             raise Refused("sampler started without its trial marker")
         save(record)
-        remove_marker(record)
+        if not replacing:
+            remove_marker(record)
 
 
 def matches_file(record):
@@ -200,6 +266,53 @@ def stopped(props):
             and props.get("MainPID") in (None, "", "0"))
 
 
+def stop_trial_invocation(name, expected):
+    if not runner.stop_invocation(expected):
+        raise Refused("could not stop the sampler trial invocation")
+    deadline = time.monotonic() + 8
+    while invocation(current := service_state(name)) == expected and not stopped(current):
+        if time.monotonic() >= deadline:
+            raise Refused("sampler trial invocation is still stopping")
+        time.sleep(0.1)
+    return current
+
+
+def discard_backup(record):
+    backup = backup_path(record)
+    if file_state(backup) == (record["previous_identity"], record["original"]):
+        backup.unlink()
+
+
+def restore_replacement(record):
+    name, path = record["name"], Path(record["file"])
+    previous = record["previous_identity"], record["original"]
+    current = service_state(name)
+    if record.get("staged") is not None and matches_file(record):
+        if not matches_fragment(record, current) or current.get("Job"):
+            raise Refused("sampler unit changed during recovery")
+        old_invocation = invocation(record["before"])
+        if not stopped(current) and (not old_invocation or invocation(current) != old_invocation):
+            expected = invocation(current)
+            if "marker" not in record or marked_invocation(record, current) != expected:
+                raise Refused("cannot identify the replacement sampler invocation")
+            current = stop_trial_invocation(name, expected)
+            if not stopped(current):
+                raise Refused("replacement sampler is still running")
+        if record.get("linked") and current["LoadState"] != "not-found":
+            ctl("disable", "--runtime", name)
+        backup = backup_path(record)
+        if file_state(backup) != previous or not matches_file(record):
+            raise Refused("sampler unit or its backup changed during recovery")
+        os.replace(backup, path)
+    elif file_state(path) != previous:
+        raise Refused("cannot restore the original sampler unit")
+    discard_backup(record)
+    ctl("daemon-reload")
+    remove_marker(record)
+    if record["before"].get("ActiveState") == "active" and stopped(service_state(name)):
+        ctl("start", name)
+
+
 def rollback_unit(record):
     name = record["name"]
     expected = record.get("invocation")
@@ -218,13 +331,7 @@ def rollback_unit(record):
     if expected and invocation(current) == expected:
         if not matches_file(record):
             return
-        if not runner.stop_invocation(expected):
-            raise Refused("could not stop the sampler trial invocation")
-        deadline = time.monotonic() + 8
-        while invocation(current := service_state(name)) == expected and not stopped(current):
-            if time.monotonic() >= deadline:
-                raise Refused("sampler trial invocation is still stopping")
-            time.sleep(0.1)
+        current = stop_trial_invocation(name, expected)
     if not stopped(current) and (current.get("Job") or not invocation(current)):
         raise Refused("sampler trial stop has not settled")
     # A replacement invocation, including one started by an installer, owns the unit now.
@@ -244,20 +351,26 @@ def rollback_unit(record):
 
 def finish(record, *, success):
     started = False
-    if matches_file(record):
+    replacing = "previous_identity" in record
+    if replacing and not success:
+        restore_replacement(record)
+    elif matches_file(record):
         if not success:
             if any(record.get(key) for key in ("staged", "linked", "invocation", "marker")):
                 rollback_unit(record)
-        elif record.get("staged") is not None:
+        elif record.get("staged") is not None or record.get("enable_on_success"):
             ctl("enable", record["file"])
             current = service_state(record["name"])
             if current.get("ActiveState") in ("inactive", "failed") and matches_file(record):
                 ctl("start", "--no-block", record["name"])
                 started = True
+            if replacing:
+                discard_backup(record)
     # Reload even if a prior cleanup unlinked the file before being interrupted.
     if not success and record.get("staged") is not None and not Path(record["file"]).exists():
         ctl("daemon-reload")
-    remove_marker(record)
+    if not replacing or success:
+        remove_marker(record)
     record_path().unlink(missing_ok=True)
     return started
 
@@ -300,7 +413,8 @@ def resume():
         if pending and transaction(pending) == trial:
             helper = service_state(recovery_unit(record))
             if helper["LoadState"] == "not-found":
-                schedule_recovery(record, runner.own_bus())
+                recovery = pending.get("recovery")
+                schedule_recovery(record, os.path.join(recovery, "bin", "bus") if recovery else runner.own_bus())
             return False
         return finish(record, success=confirmed(trial, state))
     except (OSError, Refused) as error:

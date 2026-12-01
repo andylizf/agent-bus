@@ -1,7 +1,7 @@
 """Runs as systemd units: the supervisor, requests, classes and bookings, admission, verified release, adoption and
 hot update (design 3.3-3.8, 4.1-4.3). Needs a systemd user manager with cgroup delegation (the Rocky 9 container in
 tests/container, or the GPU host); every unit is named with a test prefix and removed after."""
-import json, os, secrets, shutil, signal, subprocess, sys, time, unittest
+import json, os, secrets, shlex, shutil, signal, subprocess, sys, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -564,7 +564,7 @@ printf '%s\\n' "$event" >> "{events}"
         return src
 
     def test_upgrade_mid_run_execs_and_carries_state_then_rolls_back(self):
-        self.start_managed_sampler()
+        self.start_managed_sampler(manual=True)
         d = self.start(SLEEP)
         before = self.state(d["id"])
         r = self.bus_json("upgrade", "--build", str(self.other_build("two")), "--json")
@@ -579,13 +579,43 @@ printf '%s\\n' "$event" >> "{events}"
         wait_for(lambda: self.state(d["id"])["supervisor"]["code"] == back["installed"], 20, what="rolled back")
         print(f"\n[upgrade] exec gap {gap:.3f} s", file=sys.stderr)
 
-    def start_managed_sampler(self):
+    def start_managed_sampler(self, *, manual=False):
         # The upgrade probe verifies that the sample belongs to the managed sampler's PID.
         self.sampler_proc.terminate()
         self.sampler_proc.wait(timeout=5)
-        rc, output = runner.systemd_run(["--collect", "-p", "Type=exec", f"--unit={cli.sampler_service_name()}",
-                                         *runner.passthrough_env(), "--", PY, "-IB", self.entry_point(), "sampler"])
-        self.assertEqual(rc, 0, output)
+        unit = cli.sampler_service_name()
+        if manual:
+            path = self.tmp / unit
+            _, content = cli.sampler_service_unit(os.path.realpath(self.entry_point()))
+            path.write_text(content)
+            systemctl = shlex.quote(shutil.which("systemctl"))
+            wrapper = self.tmp / "systemctl"
+            wrapper.write_text("#!/bin/sh\n"
+                               f'if [ "$1" = --user ] && [ "$2" = enable ] && [ "$3" = {shlex.quote(str(path))} ]; then\n'
+                               f'  exec {systemctl} --user --runtime enable "$3"\nfi\n'
+                               f'exec {systemctl} "$@"\n')
+            wrapper.chmod(0o700)
+            self.env["PATH"] = str(self.tmp) + os.pathsep + self.env["PATH"]
+            runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{core.UID}")
+            drop_in = runtime / "systemd" / "user" / (unit + ".d")
+
+            def cleanup_sampler():
+                runner.sysctl("--runtime", "disable", "--now", unit)
+                for marker in drop_in.glob("90-trial-*.conf"):
+                    marker.unlink()
+                if drop_in.is_dir():
+                    drop_in.rmdir()
+                runner.sysctl("daemon-reload")
+
+            self.addCleanup(cleanup_sampler)
+            rc, out, err = runner.sysctl("link", "--runtime", str(path))
+            self.assertEqual(rc, 0, out + err)
+            rc, out, err = runner.sysctl("start", unit)
+            self.assertEqual(rc, 0, out + err)
+        else:
+            rc, output = runner.systemd_run(["--collect", "-p", "Type=exec", f"--unit={unit}",
+                                             *runner.passthrough_env(), "--", PY, "-IB", self.entry_point(), "sampler"])
+            self.assertEqual(rc, 0, output)
         self.wait_sample(time.monotonic())
 
     def test_auto_upgrade_confirms_real_supervisor_and_rolls_back_failed_pass(self):
@@ -622,7 +652,7 @@ printf '%s\\n' "$event" >> "{events}"
         self.assertEqual(self.props(d["main_unit"], "ActiveState")["ActiveState"], "active")
 
     def test_failed_exec_supervisor_exits_and_is_adopted_after_rollback(self):
-        self.start_managed_sampler()
+        self.start_managed_sampler(manual=True)
         d = self.start(SLEEP)
         prev = runner.installed_build()
         self.assertEqual(self.state(d["id"])["supervisor"]["code"], prev)

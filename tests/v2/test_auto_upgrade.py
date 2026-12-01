@@ -418,6 +418,70 @@ class AutoUpgrade(unittest.TestCase):
         self.assertNotIn("pending", au.read_state())
         self.assertNotIn("retries", au.read_state())
 
+    def test_interrupted_install_restores_previous_pin_and_link(self):
+        original = runner.build_root(core.BIN())
+        candidate = self.root / "builds" / "candidate"
+        (candidate / "bin").mkdir(parents=True)
+        (candidate / "bin" / "bus").touch()
+        pin = dict(path="/new", host=core.HOST, inode=42, fsid=13)
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                old_pin = dict(path="/old", host=core.HOST, inode="8", fsid="9")
+                if fresh:
+                    Path(core.BIN()).unlink()
+                    Path(core.CONFIG(), "board.conf").unlink()
+                else:
+                    core.save_conf(old_pin)
+                with patch.object(runner, "user_manager_ok", return_value=False), \
+                     patch.object(cli.sampler, "start_fallback"), patch.object(cli, "require_sampler"), \
+                     patch.object(au, "confirm_manual", side_effect=SystemExit(71)), au.lock(), self.assertRaises(SystemExit):
+                    cli.manual_cutover(str(candidate), 8, pin)
+                pending = au.read_state()["pending"]
+                self.assertEqual(pending["install_conf"]["inode"], "42")
+                self.assertEqual(au.doctor(False, False)["last_result"], "verifying takeover of candidate")
+                # Journals from an interrupted installer can still contain the raw numeric pin.
+                state = au.read_state()
+                state["pending"]["install_conf"] = pin
+                core.write_private(au.state_file(), state)
+                au.settle(cli.flip)
+                self.assertNotIn("pending", au.read_state())
+                if fresh:
+                    self.assertFalse(Path(core.BIN()).exists())
+                    self.assertFalse(Path(core.CONFIG(), "board.conf").exists())
+                else:
+                    self.assertEqual(runner.build_root(core.BIN()), original)
+                    self.assertEqual(core.load_conf(), old_pin)
+
+    def test_v2014_launcher_can_recover_manual_journal(self):
+        fixture = os.environ.get("AGENT_BUS_TEST_V2014")
+        if fixture:
+            previous = Path(fixture)
+        else:
+            previous = self.root / "v2014"
+            previous.mkdir()
+            archive = subprocess.check_output(["git", "archive", "152ff4f", "bin", "lib"], cwd=REPO)
+            subprocess.run(["tar", "-xf", "-", "-C", str(previous)], input=archive, check=True)
+        cli.flip(str(previous))
+        candidate = self.root / "builds" / "candidate"
+        (candidate / "bin").mkdir(parents=True)
+        (candidate / "bin" / "bus").touch()
+        with patch.object(runner, "user_manager_ok", return_value=False), \
+             patch.object(cli.sampler, "start_fallback"), patch.object(cli, "require_sampler"), \
+             patch.object(au, "confirm_manual", side_effect=SystemExit(71)), au.lock(), self.assertRaises(SystemExit):
+            cli.manual_cutover(str(candidate), 8)
+        cmd = [sys.executable, "-IB", str(previous / "bin" / "service-entry.py"), "_auto-upgrade-recover"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15,
+                                env=dict(os.environ, AGENT_BUS_SYSTEMD="off"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("takeover was interrupted", result.stdout)
+        self.assertNotIn("pending", au.read_state())
+        self.assertEqual(runner.build_root(core.BIN()), str(previous))
+
+    def test_doctor_with_partial_pending_journal(self):
+        with au.lock():
+            core.write_private(au.state_file(), {"pending": {"build": "candidate"}})
+        self.assertEqual(au.doctor(False, False)["last_result"], "verifying takeover of candidate")
+
     def real_release_repo(self):
         repo = self.root / "repo"
         au.git("init", "--quiet", str(repo))

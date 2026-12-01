@@ -4,12 +4,14 @@ import json
 import multiprocessing
 import os
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 from unittest import mock
 
 from helpers import BusTest
-from agentbus import core, page, runner, sampler
+from agentbus import auto_upgrade, core, page, runner, sampler, sampler_rollout
 
 
 class SharedSampler(BusTest):
@@ -38,9 +40,51 @@ class SharedSampler(BusTest):
     def test_sweep_records_identity_and_vanished_pid(self):
         self.set_gpus(apps=[(0, 999), (0, 1000)])
         with mock.patch.object(core, "proc_ticks", side_effect=lambda pid: None if pid == 999 else 4):
-            with mock.patch.object(core, "proc_uid", return_value=core.UID):
+            with mock.patch.object(core, "proc_owner", side_effect=lambda pid: (None, "gone") if pid == 999 else (None, "error")), \
+                 mock.patch.object(sampler, "pid_exited", side_effect=lambda pid: pid == 999):
                 procs = sampler.index(sampler.capture(5))[0]["procs"]
         self.assertEqual({p["pid"]: p["start_ticks"] for p in procs}, {999: None, 1000: 4})
+        self.assertEqual({p["pid"]: p["exited"] for p in procs}, {999: True, 1000: False})
+
+    def test_interrupted_fallback_trial_releases_writer(self):
+        self.sampler_proc.terminate()
+        self.sampler_proc.wait(timeout=5)
+        self.snapshot_path().unlink()
+        script = """
+import os
+import sys
+import time
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent.parent / "lib"))
+from agentbus import auto_upgrade, cli, sampler_rollout
+with auto_upgrade.lock():
+    def interrupt(bus, count, **kwargs):
+        from agentbus import sampler
+        started = sampler.mono()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            sample = sampler.read()
+            if sample and sample["started_mono"] >= started - 1:
+                nonce = auto_upgrade.read_state()["pending"]["fallback_trial"]
+                assert sampler_rollout.fallback_receipt(nonce).exists()
+                os._exit(71)
+            time.sleep(0.05)
+        raise AssertionError("trial writer never published")
+    cli.require_sampler = interrupt
+    cli.manual_cutover(str(Path(sys.argv[1]).parent.parent), 8)
+"""
+        build_bus = os.path.realpath(self.entry_point())
+        result = subprocess.run([sys.executable, "-IB", "-", build_bus], input=script, text=True,
+                                capture_output=True, env=dict(self.env, AGENT_BUS_SYSTEMD="off"), timeout=15)
+        self.assertEqual(result.returncode, 71, result.stderr)
+        pending = auto_upgrade.read_state()["pending"]
+        with auto_upgrade.lock():
+            auto_upgrade.settle(lambda build: auto_upgrade.link_to_build(core.BIN(), build))
+        self.assertFalse(sampler_rollout.fallback_receipt(pending["fallback_trial"]).exists())
+        self.assertNotIn("pending", auto_upgrade.read_state())
+        fd = sampler._lock()
+        self.assertIsNotNone(fd)
+        os.close(fd)
 
     def test_waits_on_precheck_reboot_stale_missing_and_mig(self):
         sample = self.wait_sample()

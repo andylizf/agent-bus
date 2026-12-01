@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from helpers import BusTest
-from agentbus import core, page
+from agentbus import core, page, sampler
 
 
 def sample():
@@ -138,6 +138,29 @@ class Page(unittest.TestCase):
         self.assertIn('class="chip alert unattributed"><b>2</b> GPUs in use, owner unknown', body)
         self.assertIn('<b>0</b> of 4 free', body)
         self.assertIn('class="blk unreg unknown', body)
+
+    def test_exited_process_keeps_gpu_busy_without_unknown_owner(self):
+        gone = dict(pid=123, start_ticks=None, uid=None, mem=12, exited=True)
+        unknown = dict(pid=124, start_ticks=None, uid=None, mem=20)
+        reading = dict(model="NVIDIA B300", mem_used=0, mem_total=100000, util=0, state="ok",
+                       other=[], unattributed_mb=0)
+        snapshot = dict(source="nvidia-smi", boot_id=core.boot_id(), gpus=[
+            dict(reading, index=0, procs=[gone]),
+            dict(reading, index=1, procs=[gone, unknown]),
+        ])
+        data = dict(sample(), entries=[], bookings=[])
+        with patch.object(sampler, "read_or_direct", return_value=snapshot):
+            data["model"], data["gpus"] = page.gpu_view()
+        feed = page.public_feed(data)
+        self.assertEqual(feed["gpus"][0]["exited"], {"count": 1, "mem_mb": 12})
+        self.assertEqual(feed["gpus"][0]["users"], {})
+        self.assertEqual(feed["gpus"][1]["users"], {"Unknown user": 20})
+        rendered = tiles(page.render(data))
+        self.assertIn("In use · process exited", rendered[0])
+        self.assertIn("Exited process", rendered[0])
+        self.assertNotIn("Owner unknown", rendered[0])
+        self.assertIn("Owner unknown", rendered[1])
+        self.assertNotIn(">Free<", rendered[0])
 
     def test_mixed_known_and_unknown_use_is_not_evidence_of_off_board_use(self):
         data = sample()
@@ -276,6 +299,7 @@ class ProcessOwners(unittest.TestCase):
         with patch.object(sampler, "_csv", side_effect=rows.get), \
              patch.object(sampler, "_smi", return_value=report), \
              patch.object(page.core, "proc_ticks", return_value=4), \
+             patch.object(page.core, "proc_owner", return_value=(60001, None)), \
              patch.object(page.core, "proc_uid", return_value=60001), \
              patch.object(page.core, "owner_name", return_value="abc1234"), \
              patch.object(page.pwd, "getpwnam", return_value=fake):

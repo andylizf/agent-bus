@@ -29,7 +29,7 @@ const kindLabel = entry => kindOf(entry) === "scheduled" ? "Scheduled" : "Backfi
 const UNKNOWN = "Unknown user";
 const occupantWarnings = { off: "Not on board", unknown: "Owner unknown", unresolved: "Run attribution unresolved" };
 const IN_USE_MB = 2048;  // a CUDA context alone stays below this; more memory, or any utilization, is someone's work
-const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.mem_mb > IN_USE_MB || gpu.util > 0;
+const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.exited || gpu.mem_mb > IN_USE_MB || gpu.util > 0;
 
 // A GPU that reads as in use is never Free, whether or not anyone is listed on it.
 function gpuStatus(gpu, entries) {
@@ -37,7 +37,10 @@ function gpuStatus(gpu, entries) {
   if (gpu.unattributed) return ["unattributed", "In use, owner unknown"];
   if (!inUse(gpu)) return entries.length ? ["claimed", "Claimed"] : ["free", "Free"];
   const users = Object.keys(gpu.users).filter(user => user !== UNKNOWN);
-  if (!users.length) return ["unattributed", "In use, owner unknown"];
+  if (!users.length) {
+    if (!Object.keys(gpu.users).length && gpu.exited) return ["busy", "In use · process exited"];
+    return ["unattributed", "In use, owner unknown"];
+  }
   const kinds = users.map(user => occupantKind(user, entries));
   if (kinds.includes("off")) return ["offboard", "Not on board"];
   if (Object.hasOwn(gpu.users, UNKNOWN)) return ["unattributed", "In use, some owners unknown"];
@@ -72,6 +75,7 @@ function tile(gpu, entries, slots, now) {
   const users = grouped(gpu);
   const [state, label] = gpuStatus(gpu, entries);
   const active = entries.filter(entry => entry.state !== "needs-reconcile");
+  const exitedMb = gpu.exited?.mem_mb || 0;
   const colour = user => user === UNKNOWN ? "var(--crit)" : slots.get(user);
   let occupants = users.map(([user, mb]) => {
     const kind = occupantKind(user, entries);
@@ -84,12 +88,20 @@ function tile(gpu, entries, slots, now) {
   if (state === "unattributed" && !users.length) occupants = `
     <li class="who unknown"><span class="dot" style="--c:var(--crit)"></span>
       <span class="name">No process listed</span><span class="flag">Owner unknown</span></li>`;
+  if (gpu.exited) {
+    const count = gpu.exited.count;
+    const name = count === 1 ? "Exited process" : `${count} exited processes`;
+    occupants += `<li class="who"><span class="name">${name}</span></li>`;
+  }
   let segments = "";
   if (gpu.total_mb) {
     segments = users.filter(([, mb]) => mb).map(([user, mb]) => `
     <span class="seg ${occupantKind(user, entries)}" style="width:${100 * mb / gpu.total_mb}%;--c:${colour(user)}"
       title="${esc(user)}: ${gib(mb)} GiB"></span>`).join("");
-    const unlisted = gpu.mem_mb - users.reduce((sum, [, mb]) => sum + mb, 0);
+    if (exitedMb) segments += `
+    <span class="seg" style="width:${100 * exitedMb / gpu.total_mb}%;--c:var(--muted)"
+      title="Exited process: ${gib(exitedMb)} GiB"></span>`;
+    const unlisted = gpu.mem_mb - users.reduce((sum, [, mb]) => sum + mb, 0) - exitedMb;
     if (state === "unattributed" && unlisted > IN_USE_MB) segments += `
     <span class="seg unknown" style="width:${100 * unlisted / gpu.total_mb}%;--c:var(--crit)"
       title="No process listed: ${gib(unlisted)} GiB"></span>`;
@@ -173,7 +185,7 @@ function calendar(data, slots) {
       if (label) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg", label,
         detail: `${gib(mb)} GiB on GPU ${gpu.gpu}, end unknown` });
     }
-    if (gpu.available && inUse(gpu) && !Object.keys(gpu.users).length) items.push({ a: now, b: now + 3 * HOUR,
+    if (gpu.available && gpuStatus(gpu, entries)[0] === "unattributed" && !Object.keys(gpu.users).length) items.push({ a: now, b: now + 3 * HOUR,
       user: UNKNOWN, type: "unreg", label: "Owner unknown", detail: `${gib(gpu.mem_mb)} GiB on GPU ${gpu.gpu}, no process listed` });
     const ends = [];
     const blocks = items.sort((a, b) => a.a - b.a || a.b - b.b).map(it => {

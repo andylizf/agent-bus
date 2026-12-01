@@ -156,8 +156,10 @@ def capture(seq):
             raise ValueError("process returned for an unlisted GPU or with an invalid PID")
         pid = int(pid)
         ticks = core.proc_ticks(pid)
-        uid = core.proc_uid(pid) if ticks is not None else None
+        uid, error = core.proc_owner(pid)
+        exited = error == "gone" and pid_exited(pid)
         if ticks is not None and core.proc_ticks(pid) != ticks:
+            exited = pid_exited(pid)
             ticks, uid = None, None
         previous = apps[uuid].get(pid)
         if previous:
@@ -165,7 +167,9 @@ def capture(seq):
             mem = max(previous["mem"] or 0, mem or 0) if None not in (previous["mem"], mem) else None
             if (ticks, uid) != (previous["start_ticks"], previous["uid"]):
                 ticks, uid = None, None
-        apps[uuid][pid] = dict(pid=pid, start_ticks=ticks, uid=uid, type=kind, mem=mem)
+                exited = exited and previous.get("exited", False)
+        apps[uuid][pid] = dict(pid=pid, start_ticks=ticks, uid=uid if ticks is not None else None,
+                               type=kind, mem=mem, exited=exited)
 
     for uuid, pid, mem in _csv(APPS_QUERY):
         record(uuid, pid, "C", _number(mem))
@@ -247,7 +251,7 @@ def run(lock_fd=None):
         os.close(fd)
 
 
-def start_fallback(bus):
+def start_fallback(bus, *, trial=None, guard_bus=None):
     """Start the same singleton across fallback supervisors. The child inherits the locked descriptor."""
     fd = _lock()
     if fd is None:
@@ -256,9 +260,14 @@ def start_fallback(bus):
         log = os.open(private_dir(local_dir()) / "sampler.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND |
                       os.O_NOFOLLOW, 0o600)
         try:
-            return subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--guard-fd", str(fd)],
-                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                                    pass_fds=(fd,))
+            env = os.environ.copy()
+            if trial:
+                from .sampler_rollout import FALLBACK_TRIAL_ENV
+                env[FALLBACK_TRIAL_ENV] = trial
+                env["AGENT_BUS_SAMPLER_TRIAL_BUS"] = bus
+            subprocess.Popen([sys.executable, "-IB", guard_bus or bus, "sampler", "--guard-fd", str(fd)],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                             pass_fds=(fd,), env=env)
         finally:
             os.close(log)
     finally:
@@ -267,15 +276,35 @@ def start_fallback(bus):
 
 def guard(bus, fd):
     """Restart a detached writer after its progress alarm or any other unexpected exit."""
+    from . import sampler_rollout as rollout
+
     def stop(_signum, _frame):
         raise SystemExit
     signal.signal(signal.SIGTERM, stop)
+    nonce = os.environ.pop(rollout.FALLBACK_TRIAL_ENV, None)
+    bus = os.environ.pop("AGENT_BUS_SAMPLER_TRIAL_BUS", bus)
+    receipt = rollout.fallback_receipt(nonce) if nonce else None
+
+    def allowed():
+        nonlocal nonce
+        if not nonce:
+            return True
+        phase = rollout.fallback_phase(nonce)
+        if phase == "confirmed":
+            nonce = None
+            receipt.unlink(missing_ok=True)
+        return phase != "aborted"
+
     try:
-        while True:
+        if receipt is not None:
+            core.write_private(receipt, core.proc_identity(os.getpid()) or {})
+        while allowed():
             child = subprocess.Popen([sys.executable, "-IB", bus, "sampler", "--lock-fd", str(fd)], pass_fds=(fd,))
             try:
                 deadline = mono() + WATCHDOG_S
                 while child.poll() is None:
+                    if not allowed():
+                        return
                     sample = read(float("inf"))
                     if sample and sample["pid"] == child.pid:
                         deadline = sample["ended_mono"] + WATCHDOG_S
@@ -289,6 +318,18 @@ def guard(bus, fd):
             time.sleep(2)
     finally:
         os.close(fd)
+        if receipt is not None:
+            receipt.unlink(missing_ok=True)
+
+
+def process_build(pid):
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if argv[1] == b"-IB" and argv[3] == b"sampler":
+            return str(Path(os.fsdecode(argv[2])).resolve().parents[1])
+    except (OSError, IndexError):
+        pass
+    return None
 
 
 def index(sample):
@@ -306,6 +347,24 @@ def process_uid(proc):
             and core.proc_ticks(pid) == ticks):
         return uid
     return None
+
+
+def pid_exited(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
+
+
+def process_exited(proc, boot):
+    if proc.get("exited"):
+        return True
+    pid, ticks = proc["pid"], proc["start_ticks"]
+    return (core.identity_gone(dict(pid=pid, boot_id=boot, ticks=ticks))
+            and (core.proc_ticks(pid) is not None or pid_exited(pid)))
 
 
 def diagnostics(indices, sample):

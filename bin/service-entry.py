@@ -21,7 +21,13 @@ def main():
     build = os.path.dirname(os.path.dirname(bus))
     previous = pending.get("previous") if isinstance(pending, dict) else None
     recovering = isinstance(previous, str) and (build == previous or os.path.basename(build) == pending.get("build"))
-    if recovering:
+    candidate = pending.get("candidate") if isinstance(pending, dict) and pending.get("manual") else None
+    if isinstance(candidate, str) and os.path.basename(candidate) == pending.get("build") and (
+            recovering or (previous is None and (os.path.basename(build) == pending["build"] or not os.path.exists(installed)))):
+        recovering = True
+        build = pending.get("recovery") or candidate
+        bus = os.path.join(build, "bin", "bus")
+    elif recovering:
         build = previous
         bus = os.path.join(build, "bin", "bus")
     action = sys.argv[1]

@@ -288,16 +288,7 @@ def bootstrap(*, timer=True):
         upgrade_lock.release()
 
 
-def install_timer():
-    host = core.load_conf().get("host")
-    if not host:
-        raise Refused("no board host in board.conf")
-    local = socket.gethostname()
-    domain = local.partition(".")[2]
-    fqdn = f"{host}.{domain}" if domain and "." not in host else host
-    core.component(fqdn, "board host")
-    units = unit_dir()
-    units.mkdir(parents=True, exist_ok=True)
+def install_service_entry():
     entry = service_entry()
     path = os.path.join(runner.build_root(), "bin", "service-entry.py")
     core.private_dir()
@@ -308,6 +299,20 @@ def install_timer():
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+    return entry
+
+
+def install_timer():
+    host = core.load_conf().get("host")
+    if not host:
+        raise Refused("no board host in board.conf")
+    local = socket.gethostname()
+    domain = local.partition(".")[2]
+    fqdn = f"{host}.{domain}" if domain and "." not in host else host
+    core.component(fqdn, "board host")
+    units = unit_dir()
+    units.mkdir(parents=True, exist_ok=True)
+    entry = install_service_entry()
     name = unit_name()
     env = "\n".join(f"Environment={json.dumps(key + '=' + os.environ[key].replace('%', '%%'))}"
                     for key in ("AGENT_BUS_BIN", "AGENT_BUS_CONFIG", "AGENT_BUS_STATE", "AGENT_BUS_BUILDS",
@@ -435,7 +440,7 @@ def rollback(state, flip, reason):
         pending["failure"] = reason
         pending["failure_result"] = (f"manual switch failed: {reason}" if pending.get("manual") else
                                      record_failure(state, pending["to"], pending["commit"], pending["build"], reason))
-    result = pending.get("failure_result") or state["last_result"]
+    result = pending.get("failure_result") or state.get("last_result") or reason
     state["last_result"] = result
     core.write_private(state_file(), state)
     try:
@@ -448,13 +453,15 @@ def rollback(state, flip, reason):
                 flip(previous)
         elif current != previous:
             # The operator used another entry point while the trial was pending.
-            state["last_result"] = f"{result}; kept operator-selected build {os.path.basename(current)}"
+            state["last_result"] = f"{result}; kept operator-selected build {os.path.basename(current or '')}"
             sampler_rollout.rollback(pending)
+            sampler_rollout.wait_fallback_exit(pending)
             del state["pending"]
             core.write_private(state_file(), state)
             return state["last_result"]
-        if "install_conf" in pending and core.load_conf() == pending["install_conf"]:
-            if pending["previous_conf"] != pending["install_conf"]:
+        installed_pin = {k: str(v) for k, v in pending.get("install_conf", {}).items()}
+        if installed_pin and core.load_conf() == installed_pin:
+            if pending["previous_conf"] != installed_pin:
                 if pending["previous_conf"]:
                     core.save_conf(pending["previous_conf"])
                 else:
@@ -468,6 +475,7 @@ def rollback(state, flip, reason):
             wait_for_takeover(os.path.basename(previous), active, after_ns=restored_at_ns)
             state["last_result"] = f"{result}; previous build supervising all live runs"
         sampler_rollout.rollback(pending)
+        sampler_rollout.wait_fallback_exit(pending)
         del state["pending"]
     except (OSError, Refused) as e:
         state["last_result"] = f"{result}; rollback recovery failed: {e}"
@@ -500,7 +508,8 @@ def doctor(user_manager, linger):
         _, out, _ = runner.sysctl("is-active", unit_name() + ".timer")
         timer = out.strip() or "unavailable"
     pending = state.get("pending")
-    result = state.get("last_result") or (f"verifying takeover of {pending['to']}" if pending else None)
+    result = state.get("last_result") or (f"verifying takeover of {pending.get('to') or pending.get('build') or 'candidate'}"
+                                         if pending else None)
     return dict(enabled=enabled, timer=timer, current_tag=current.get("tag"), current_build=installed,
                 base=current.get("base"), quarantine=state.get("quarantine", {}), retries=state.get("retries", {}),
                 last_check=state.get("last_check"), last_result=result, timer_error=state.get("timer_error"),

@@ -511,32 +511,36 @@ def manual_cutover(build, count=None, conf=None):
     previous = runner.build_root(core.BIN()) if runner.installed_build() is not None else None
     systemd = runner.user_manager_ok()
     active = {r["id"]: r["run"] for r in auto_upgrade.live_runs() if r["mode"] == "systemd"} if systemd else {}
-    pending = dict(build=runner.build_id(build), previous=previous, commit=secrets.token_hex(16),
-                   time=auto_upgrade.wall_time(), runs=active, manual=True)
+    pending = dict(build=runner.build_id(build), previous=previous, commit=secrets.token_hex(20),
+                   time=auto_upgrade.wall_time(), runs=active, manual=True, candidate=build,
+                   recovery=copy_build(runner.build_root()),
+                   **{"from": runner.build_version(previous) if previous else "uninstalled",
+                      "to": runner.build_version(build)})
     if conf is not None:
-        pending.update(install_conf=conf, previous_conf=core.load_conf())
+        pending.update(install_conf={k: str(v) for k, v in conf.items()}, previous_conf=core.load_conf())
+    auto_upgrade.install_service_entry()
+    if not systemd:
+        pending["fallback_trial"] = pending["commit"]
     state = auto_upgrade.read_state()
     state["pending"] = pending
+    state.pop("last_result", None)
     core.write_private(auto_upgrade.state_file(), state)
     bus = os.path.join(build, "bin", "bus")
-    fallback = None
     try:
         if systemd:
             prepare_sampler(pending, bus, count)
         else:
-            fallback = sampler.start_fallback(bus)
+            sampler.start_fallback(bus, trial=pending["fallback_trial"],
+                                   guard_bus=os.path.join(pending["recovery"], "bin", "bus"))
             require_sampler(bus, count, start=False, systemd=False, wait=18)
         flip(build)
         auto_upgrade.wait_for_takeover(pending["build"], active)
-        require_sampler(bus, count, start=False, systemd=systemd)
+        require_sampler(bus, count, start=False, systemd=systemd, build=build if systemd else None)
         if conf is not None:
             core.save_conf(conf)
         auto_upgrade.confirm_manual(build, pending)
     except (OSError, Refused) as error:
         result = auto_upgrade.rollback(state, flip, str(error))
-        if fallback is not None and fallback.poll() is None:
-            fallback.terminate()
-            fallback.wait(timeout=10)
         raise Refused(result) from error
     sampler_rollout.complete(pending)
 
@@ -616,7 +620,8 @@ def pinned_sampler_count():
 
 def prepare_sampler(pending, bus, count):
     sampler_rollout.start(pending, bus, *sampler_service_unit(bus))
-    require_sampler(bus, count, start=False, systemd=True, wait=18)
+    require_sampler(bus, count, start=False, systemd=True, wait=18,
+                    build=runner.build_root(bus) if pending.get("manual") else None)
 
 
 def cmd_upgrade_probe(a):
@@ -934,7 +939,7 @@ def install_sampler_service(bus):
             raise Refused(f"sampler service: {stderr.strip() or stdout.strip()}")
 
 
-def require_sampler(bus, count, *, start, systemd=None, wait=None):
+def require_sampler(bus, count, *, start, systemd=None, wait=None, build=None):
     if systemd is None:
         systemd = runner.user_manager_ok()
     if start:
@@ -953,7 +958,8 @@ def require_sampler(bus, count, *, start, systemd=None, wait=None):
         targets = sampler.index(sample)
         if sample and all(targets.get(i, {}).get("state") == "ok" for i in range(count)):
             if not systemd or (pid == str(sample["pid"]) and sample["start_ticks"] is not None
-                               and core.proc_ticks(sample["pid"]) == sample["start_ticks"]):
+                               and core.proc_ticks(sample["pid"]) == sample["start_ticks"]
+                               and (build is None or sampler.process_build(sample["pid"]) == build)):
                 return
         if time.monotonic() >= deadline:
             raise Refused("GPU sampler did not publish a fresh, covering snapshot")

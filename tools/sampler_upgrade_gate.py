@@ -58,6 +58,20 @@ def crash_probe(build, runs):
         cli.main(["_upgrade-probe", *runs])
 
 
+def crash_install(board):
+    sys.path.insert(0, str(ROOT / "lib"))
+    from agentbus import auto_upgrade, cli, core, runner, sampler_rollout
+
+    def interrupt(*args):
+        record = core.read_private(sampler_rollout.record_path())
+        rc, out, err = runner.sysctl("stop", sampler_rollout.recovery_unit(record))
+        assert rc == 0, out + err
+        os._exit(71)
+
+    with patch.object(auto_upgrade, "confirm_manual", side_effect=interrupt):
+        cli.main(["_install", "--src", str(ROOT), "--board", board, "--prepare-sampler"])
+
+
 def transaction(previous, *, fail, interrupt_cleanup):
     sys.path.insert(0, str(previous / "lib"))
     from agentbus import auto_upgrade, cli, core, runner
@@ -185,6 +199,51 @@ def gate(previous, manual=None):
                     assert fd is not None, "trial writer still holds the sampler lock"
                     os.close(fd)
 
+                if manual == "reinstall":
+                    from agentbus import auto_upgrade
+
+                    old_build = runner.build_root(core.BIN())
+                    original_pin = core.load_conf()
+                    command(*bus, "sampler", "--install-service", env=env)
+                    original_unit = unit_file.read_bytes()
+                    entry = auto_upgrade.service_entry()
+                    shutil.copyfile(previous / "bin" / "service-entry.py", entry)
+                    alternate = str(root / "alternate-board")
+                    command("bash", str(ROOT / "setup-board.sh"), alternate, core.HOST, "--gpus", "2", "--blocks", "3",
+                            env=env)
+                    interrupted = subprocess.run((*args, "--crash-install", alternate), env=env, capture_output=True,
+                                                 text=True, timeout=90)
+                    assert interrupted.returncode == 71, interrupted
+                    assert core.load_conf()["path"] == alternate and runner.installed_build() != old
+                    candidate_pid = runner.unit_props(unit, "MainPID")["MainPID"]
+                    assert sampler.process_build(int(candidate_pid)) == runner.build_root(core.BIN())
+                    assert "takeover was interrupted" in command(sys.executable, "-IB", entry, "_auto-upgrade-recover",
+                                                                 env=env)
+                    assert runner.build_root(core.BIN()) == old_build and core.load_conf() == original_pin
+                    old_pid = runner.unit_props(unit, "MainPID")["MainPID"]
+                    assert enabled() and unit_file.read_bytes() == original_unit
+                    assert sampler.process_build(int(old_pid)) == old_build
+                    assert not sampler_rollout.record_path().exists() and not auto_upgrade.read_state().get("pending")
+
+                    command("bash", str(ROOT / "bin" / "install.sh"), "--board", board, "--no-timer",
+                            "--no-auto-upgrade", env=env)
+                    new_build = runner.build_root(core.BIN())
+                    assert new_build != old_build and enabled() and str(new_build).encode() in unit_file.read_bytes()
+                    rc, out, err = runner.sysctl("restart", unit)
+                    assert rc == 0, out + err
+                    pid = int(runner.unit_props(unit, "MainPID")["MainPID"])
+                    assert sampler.process_build(pid) == new_build
+                    snapshot = wait_for(lambda: (s if (s := sampler.read()) and s["pid"] == pid else None),
+                                        "new build sample after explicit restart")
+                    assert set(sampler.index(snapshot)) == {0, 1}
+                    assert runner.unit_props(info["main_unit"], *fields) == before
+                    release = json.loads(command(*bus, "release", rid, "--wait", "40", "--json", env=env))
+                    assert release["released"], release
+                    print(json.dumps(dict(path="reinstall", interrupted_pin_restored=True, v2014_service_recovered=True,
+                                          original_sampler_restored=True, new_sampler_after_restart=True,
+                                          gpu_count=2, release=True)), flush=True)
+                    return
+
                 if manual:
                     if manual == "upgrade":
                         switch = (sys.executable, "-IB", str(ROOT / "bin" / "bus"), "upgrade",
@@ -291,11 +350,14 @@ if __name__ == "__main__":
     parser.add_argument("--transaction", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fail", choices=("before", "after", "activation"), help=argparse.SUPPRESS)
     parser.add_argument("--crash-probe", nargs="+", help=argparse.SUPPRESS)
+    parser.add_argument("--crash-install", help=argparse.SUPPRESS)
     parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--manual", choices=("upgrade", "install"), help="exercise a manual installation path")
+    parser.add_argument("--manual", choices=("upgrade", "install", "reinstall"), help="exercise a manual installation path")
     args = parser.parse_args()
     if args.crash_probe:
         crash_probe(Path(args.crash_probe[0]), args.crash_probe[1:])
+    elif args.crash_install:
+        crash_install(args.crash_install)
     elif args.transaction:
         transaction(args.previous.resolve(), fail=args.fail, interrupt_cleanup=args.interrupt_cleanup)
     else:
