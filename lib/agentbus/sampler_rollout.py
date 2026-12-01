@@ -14,14 +14,14 @@ TRIAL_ENV = "AGENT_BUS_SAMPLER_TRIAL"
 FALLBACK_TRIAL_ENV = "AGENT_BUS_SAMPLER_FALLBACK_TRIAL"
 
 
-def record_path(replacement=False):
-    # The previous CLI can recover the build switch while this journal protects its existing unit.
-    return Path(core.STATE(), "sampler-replacement.json" if replacement else "sampler-trial.json")
+def record_path(manual=False):
+    # The previous CLI can recover the build switch while this journal protects manual unit changes.
+    return Path(core.STATE(), "sampler-manual.json" if manual else "sampler-trial.json")
 
 
 def active_record_path():
-    replacement = record_path(replacement=True)
-    return replacement if replacement.exists() else record_path()
+    manual = record_path(manual=True)
+    return manual if manual.exists() else record_path()
 
 
 def fallback_receipt(nonce):
@@ -81,7 +81,7 @@ def service_state(name):
 
 
 def save(record):
-    core.write_private(record_path("replacement" in record), record)
+    core.write_private(record_path(record.get("manual")), record)
 
 
 def file_state(path):
@@ -203,9 +203,9 @@ def start(pending, bus, unit, content):
                   before=before, original=original, identity=identity,
                   token=secrets.token_hex(6))
     if pending.get("manual"):
-        record["enable_on_success"] = True
+        record.update(manual=True, bus=bus)
         if identity is not None and original != content:
-            record.update(replacement=content, bus=bus)
+            record["replacement"] = content
     save(record)
     # Older upgraders cannot restore this service themselves. The helper starts before any unit mutation
     # and waits on the upgrade lock until rollback has handed the runs to the previous readers.
@@ -213,7 +213,7 @@ def start(pending, bus, unit, content):
         recovery = pending.get("recovery")
         schedule_recovery(record, os.path.join(recovery, "bin", "bus") if recovery else bus)
     except Refused:
-        record_path("replacement" in record).unlink(missing_ok=True)
+        record_path(record.get("manual")).unlink(missing_ok=True)
         raise
     replacing = "replacement" in record
     if identity is None:
@@ -272,10 +272,49 @@ def stop_trial_invocation(name, expected):
     return current
 
 
+def backup_path(record):
+    path = Path(record["file"])
+    return path.with_name(f".{path.name}.rollback-{record['token']}")
+
+
+def discard_backup(record):
+    backup = backup_path(record)
+    if file_state(backup) == (record["identity"], record["original"]):
+        backup.unlink()
+
+
+def matches_replacement(record):
+    identity = record.get("installed_identity")
+    return identity is not None and file_state(Path(record["file"])) == (identity, record["replacement"])
+
+
+def restore_enablement(record):
+    if not record.get("enable_attempted"):
+        return
+    before = record["before"].get("UnitFileState")
+    name = record["name"]
+    current = service_state(name).get("UnitFileState")
+    if current in ("enabled", "enabled-runtime", "linked", "linked-runtime") and current != before:
+        scope = ("--runtime",) if current.endswith("-runtime") else ()
+        ctl("disable", *scope, name)
+    if before in ("linked", "linked-runtime") and service_state(name).get("UnitFileState") != before:
+        scope = ("--runtime",) if before == "linked-runtime" else ()
+        ctl("link", *scope, record["file"])
+
+
 def restore_replacement(record):
+    from . import sampler
+
     name = record["name"]
     current = service_state(name)
-    if not matches_fragment(record, current) or not matches_file(record) or current.get("Job"):
+    if not matches_fragment(record, current) or current.get("Job"):
+        raise Refused("sampler unit changed during recovery")
+    if matches_replacement(record):
+        backup = backup_path(record)
+        if file_state(backup) != (record["identity"], record["original"]):
+            raise Refused("original sampler unit backup is unavailable")
+        os.replace(backup, record["file"])
+    elif not matches_file(record):
         raise Refused("sampler unit changed during recovery")
     remove_marker(record)
     current = service_state(name)
@@ -283,21 +322,29 @@ def restore_replacement(record):
         raise Refused("sampler trial is still settling")
     if "marker" in record and not stopped(current) and invocation(current) != invocation(record["before"]):
         trial = marked_invocation(record, current)
+        if (not trial and record.get("installed_identity")
+                and sampler.process_build(int(current.get("MainPID") or 0)) == runner.build_root(record["bus"])):
+            trial = invocation(current)
         if trial:
             current = stop_trial_invocation(name, trial)
             if not stopped(current):
                 raise Refused("trial sampler is still running")
-    if record.get("linked") and stopped(current) and current["LoadState"] != "not-found":
+    restore_enablement(record)
+    if record.get("linked") and stopped(current) and service_state(name)["LoadState"] != "not-found":
         ctl("disable", "--runtime", name)
     if record["before"].get("ActiveState") == "active" and stopped(service_state(name)):
         ctl("start", name)
+    discard_backup(record)
 
 
 def install_replacement(record):
-    from . import sampler
-
     path = Path(record["file"])
     if matches_file(record):
+        backup = backup_path(record)
+        if not backup.exists():
+            os.link(path, backup)
+        if file_state(backup) != (record["identity"], record["original"]):
+            raise Refused("sampler unit changed before backup")
         tmp = path.with_name(f".{path.name}.trial-{record['token']}-{secrets.token_hex(4)}")
         try:
             stream = tmp.open("x")
@@ -310,20 +357,13 @@ def install_replacement(record):
             record["installed_identity"] = [metadata.st_dev, metadata.st_ino]
             save(record)
             if not matches_file(record):
-                raise Refused("sampler unit changed before the confirmed replacement")
+                raise Refused("sampler unit changed before the replacement")
             os.replace(tmp, path)
         finally:
             if tmp.exists():
                 tmp.unlink()
-    elif file_state(path) != (record.get("installed_identity"), record["replacement"]):
-        raise Refused("sampler unit changed before finalizing the confirmed replacement")
-    remove_marker(record)
-    ctl("enable", record["file"])
-    current = service_state(record["name"])
-    if sampler.process_build(int(current.get("MainPID") or 0)) != runner.build_root(record["bus"]):
-        ctl("restart", "--no-block", record["name"])
-        return True
-    return False
+    elif not matches_replacement(record):
+        raise Refused("sampler unit changed before finalizing the replacement")
 
 
 def rollback_unit(record):
@@ -349,7 +389,12 @@ def rollback_unit(record):
         raise Refused("sampler trial stop has not settled")
     # A replacement invocation, including one started by an installer, owns the unit now.
     if not inactive_owned_unit(record, current):
+        if matches_file(record) and invocation(current) == invocation(record.get("before", {})):
+            restore_enablement(record)
         return
+    restore_enablement(record)
+    if record.get("enable_attempted"):
+        current = service_state(name)
     if record.get("linked") and current["LoadState"] != "not-found":
         ctl("disable", "--runtime", name)
         current = service_state(name)
@@ -365,16 +410,16 @@ def rollback_unit(record):
 def finish(record, *, success):
     started = False
     replacing = "replacement" in record
-    if replacing:
-        if success:
-            started = install_replacement(record)
-        else:
-            restore_replacement(record)
+    if success and record.get("manual"):
+        if replacing:
+            discard_backup(record)
+    elif replacing:
+        restore_replacement(record)
     elif matches_file(record):
         if not success:
-            if any(record.get(key) for key in ("staged", "linked", "invocation", "marker")):
+            if any(record.get(key) for key in ("staged", "linked", "invocation", "marker", "enable_attempted")):
                 rollback_unit(record)
-        elif record.get("staged") is not None or record.get("enable_on_success"):
+        elif record.get("staged") is not None:
             ctl("enable", record["file"])
             current = service_state(record["name"])
             if current.get("ActiveState") in ("inactive", "failed") and matches_file(record):
@@ -383,9 +428,9 @@ def finish(record, *, success):
     # Reload even if a prior cleanup unlinked the file before being interrupted.
     if not success and record.get("staged") is not None and not Path(record["file"]).exists():
         ctl("daemon-reload")
-    if not replacing:
+    if not replacing and not (success and record.get("manual")):
         remove_marker(record)
-    record_path(replacing).unlink(missing_ok=True)
+    record_path(record.get("manual")).unlink(missing_ok=True)
     return started
 
 
@@ -393,6 +438,33 @@ def rollback(pending):
     record = core.read_private(active_record_path())
     if record and record.get("host") == core.HOST and record.get("transaction") == transaction(pending):
         finish(record, success=False)
+
+
+def finalize(pending):
+    from . import sampler
+
+    record = core.read_private(record_path(manual=True))
+    if not record or record.get("host") != core.HOST or record.get("transaction") != transaction(pending):
+        raise Refused("sampler installation journal is unavailable")
+    replacing = "replacement" in record
+    if replacing:
+        install_replacement(record)
+    remove_marker(record)
+    name = record["name"]
+    current = service_state(name)
+    enabled = ("enabled", "enabled-runtime")
+    if current.get("UnitFileState") not in enabled:
+        record["enable_attempted"] = True
+        save(record)
+        ctl("enable", record["file"])
+        current = service_state(name)
+    if (current.get("UnitFileState") not in enabled or current["LoadState"] != "loaded"
+            or not matches_fragment(record, current) or not current.get("FragmentPath")
+            or not (matches_replacement(record) if replacing else matches_file(record))
+            or ("marker" in record and Path(record["marker"]).exists())):
+        raise Refused("permanent sampler unit could not be verified")
+    if sampler.process_build(int(current.get("MainPID") or 0)) != runner.build_root(record["bus"]):
+        ctl("restart", name)
 
 
 def complete(pending):

@@ -409,6 +409,7 @@ class AutoUpgrade(unittest.TestCase):
 
         with patch.object(runner, "user_manager_ok", return_value=True), \
              patch.object(cli, "prepare_sampler", side_effect=prepare), \
+             patch.object(au.sampler_rollout, "finalize"), \
              patch.object(cli, "require_sampler", side_effect=post_switch), \
              patch.object(au.sampler_rollout, "rollback") as cleanup, \
              self.assertRaisesRegex(core.Refused, "snapshot lost after switch"):
@@ -417,6 +418,28 @@ class AutoUpgrade(unittest.TestCase):
         self.assertEqual(runner.build_root(core.BIN()), previous)
         self.assertNotIn("pending", au.read_state())
         self.assertNotIn("retries", au.read_state())
+
+    def test_failed_sampler_finalization_rolls_back_before_confirmation(self):
+        previous = runner.build_root(core.BIN())
+        candidate = self.root / "builds" / "candidate"
+        (candidate / "bin").mkdir(parents=True)
+        (candidate / "bin" / "bus").touch()
+
+        def finalize(pending):
+            self.assertEqual(runner.build_root(core.BIN()), str(candidate))
+            self.assertEqual(au.read_state()["pending"], pending)
+            raise OSError("permanent sampler unit write failed")
+
+        with patch.object(runner, "user_manager_ok", return_value=True), \
+             patch.object(cli, "prepare_sampler"), patch.object(au.sampler_rollout, "finalize", side_effect=finalize), \
+             patch.object(au.sampler_rollout, "rollback") as cleanup, patch.object(au, "confirm_manual") as confirm, \
+             au.lock(), self.assertRaisesRegex(core.Refused, "permanent sampler unit write failed"):
+            cli.manual_cutover(str(candidate), 8)
+        confirm.assert_not_called()
+        cleanup.assert_called_once()
+        self.assertEqual(runner.build_root(core.BIN()), previous)
+        self.assertNotIn("pending", au.read_state())
+        self.assertNotIn("manual_trial", au.read_state())
 
     def test_interrupted_install_restores_previous_pin_and_link(self):
         original = runner.build_root(core.BIN())

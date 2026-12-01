@@ -536,14 +536,21 @@ def manual_cutover(build, count=None, conf=None):
             require_sampler(bus, count, start=False, systemd=False, wait=18)
         flip(build)
         auto_upgrade.wait_for_takeover(pending["build"], active)
-        require_sampler(bus, count, start=False, systemd=systemd, build=build if systemd else None)
+        if systemd:
+            sampler_rollout.finalize(pending)
+        require_sampler(bus, count, start=False, systemd=systemd, build=build if systemd else None,
+                        wait=18 if systemd else None)
         if conf is not None:
             core.save_conf(conf)
         auto_upgrade.confirm_manual(build, pending)
     except (OSError, Refused) as error:
         result = auto_upgrade.rollback(state, flip, str(error))
         raise Refused(result) from error
-    sampler_rollout.complete(pending)
+    if systemd:
+        try:
+            sampler_rollout.complete(pending)
+        except (OSError, Refused) as error:
+            print(f"bus: sampler cleanup will retry: {error}", file=sys.stderr)
 
 
 def cmd_upgrade(a):

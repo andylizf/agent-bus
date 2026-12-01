@@ -2,6 +2,7 @@
 """Exercise the v2.0.13 auto-upgrade transaction and sampler service on a private board."""
 
 import argparse
+import errno
 import json
 import os
 import secrets
@@ -58,7 +59,7 @@ def crash_probe(build, runs):
         cli.main(["_upgrade-probe", *runs])
 
 
-def crash_install(board, *, before_flip=False):
+def crash_install(board, *, before_flip=False, fault=None):
     sys.path.insert(0, str(ROOT / "lib"))
     from agentbus import auto_upgrade, cli, core, runner, sampler_rollout
 
@@ -68,9 +69,41 @@ def crash_install(board, *, before_flip=False):
         assert rc == 0, out + err
         os._exit(71)
 
+    def check_finalization():
+        pending = auto_upgrade.read_state()["pending"]
+        assert runner.installed_build() == pending["build"]
+        for rid in pending["runs"]:
+            assert runner.load_state(rid)["supervisor"]["code"] == pending["build"]
+        return core.read_private(sampler_rollout.active_record_path())
+
+    install = ["_install", "--src", str(ROOT), "--board", board, "--prepare-sampler"]
+    if fault == "write":
+        replace = os.replace
+        unit = Path(cli.sampler_service_unit(runner.own_bus())[0])
+
+        def fail_unit_write(src, dest):
+            if Path(dest) == unit and Path(src).name.startswith(f".{unit.name}.trial-"):
+                check_finalization()
+                raise OSError(errno.EROFS, "injected permanent sampler unit write failure")
+            return replace(src, dest)
+
+        with patch.object(os, "replace", side_effect=fail_unit_write):
+            return cli.main(install)
+    if fault == "verify":
+        finalize = sampler_rollout.finalize
+
+        def fail_after_write(pending):
+            finalize(pending)
+            record = check_finalization()
+            assert sampler_rollout.matches_replacement(record)
+            assert sampler_rollout.backup_path(record).is_file() and not Path(record["marker"]).exists()
+            raise core.Refused("injected permanent sampler unit verification failure")
+
+        with patch.object(sampler_rollout, "finalize", side_effect=fail_after_write):
+            return cli.main(install)
     owner, method = (cli, "flip") if before_flip else (auto_upgrade, "confirm_manual")
     with patch.object(owner, method, side_effect=interrupt):
-        cli.main(["_install", "--src", str(ROOT), "--board", board, "--prepare-sampler"])
+        return cli.main(install)
 
 
 def transaction(previous, *, fail, interrupt_cleanup):
@@ -216,7 +249,7 @@ def gate(previous, manual=None):
                     interrupted = subprocess.run((*args, "--crash-install", alternate, "--before-flip"), env=env,
                                                  capture_output=True, text=True, timeout=90)
                     assert interrupted.returncode == 71, interrupted
-                    trial_path = sampler_rollout.record_path(replacement=True)
+                    trial_path = sampler_rollout.record_path(manual=True)
                     trial = core.read_private(trial_path)
                     assert trial and Path(trial["marker"]).is_file()
                     assert not sampler_rollout.record_path().exists()
@@ -249,6 +282,23 @@ def gate(previous, manual=None):
                     assert sampler.process_build(int(old_pid)) == old_build
                     assert not trial_path.exists() and not auto_upgrade.read_state().get("pending")
 
+                    for fault in ("write", "verify"):
+                        rejected = subprocess.run((*args, "--crash-install", alternate, "--install-fault", fault),
+                                                  env=env, capture_output=True, text=True, timeout=90)
+                        message = f"injected permanent sampler unit {'write' if fault == 'write' else 'verification'} failure"
+                        assert rejected.returncode == 1 and message in rejected.stderr, rejected
+                        assert "rollback recovery failed" not in rejected.stderr, rejected
+                        assert runner.build_root(core.BIN()) == old_build and core.load_conf() == original_pin
+                        assert runner.load_state(rid)["supervisor"]["code"] == old
+                        assert runner.unit_props(info["main_unit"], *fields) == before
+                        assert enabled() and unit_file.read_bytes() == original_unit
+                        assert unit_file.stat().st_ino == original_inode
+                        assert sampler.process_build(int(runner.unit_props(unit, "MainPID")["MainPID"])) == old_build
+                        assert not trial_path.exists() and not auto_upgrade.read_state().get("pending")
+                        assert not auto_upgrade.read_state().get("manual_trial")
+                        assert not list(unit_file.parent.glob(f".{unit_file.name}.rollback-*"))
+                        assert not runner.unit_props(unit, "DropInPaths")["DropInPaths"]
+
                     command("bash", str(ROOT / "bin" / "install.sh"), "--board", board, "--no-timer",
                             "--no-auto-upgrade", env=env)
                     new_build = runner.build_root(core.BIN())
@@ -266,6 +316,7 @@ def gate(previous, manual=None):
                     print(json.dumps(dict(path="reinstall", v2014_cli_preserved_unit=True,
                                           interrupted_pin_restored=True, v2014_service_recovered=True,
                                           original_sampler_restored=True, new_sampler_after_restart=True,
+                                          finalize_failure_rollbacks=["write", "verify"],
                                           gpu_count=2, release=True)), flush=True)
                     return
 
@@ -282,7 +333,7 @@ def gate(previous, manual=None):
                     assert runner.installed_build() == old
                     assert runner.unit_props(info["main_unit"], *fields) == before
                     stopped_writer()
-                    assert not unit_file.exists() and not sampler_rollout.record_path().exists()
+                    assert not unit_file.exists() and not sampler_rollout.active_record_path().exists()
 
                     set_driver(spec, gpus)
                     command(*switch, env=env)
@@ -377,13 +428,14 @@ if __name__ == "__main__":
     parser.add_argument("--crash-probe", nargs="+", help=argparse.SUPPRESS)
     parser.add_argument("--crash-install", help=argparse.SUPPRESS)
     parser.add_argument("--before-flip", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--install-fault", choices=("write", "verify"), help=argparse.SUPPRESS)
     parser.add_argument("--interrupt-cleanup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--manual", choices=("upgrade", "install", "reinstall"), help="exercise a manual installation path")
     args = parser.parse_args()
     if args.crash_probe:
         crash_probe(Path(args.crash_probe[0]), args.crash_probe[1:])
     elif args.crash_install:
-        crash_install(args.crash_install, before_flip=args.before_flip)
+        sys.exit(crash_install(args.crash_install, before_flip=args.before_flip, fault=args.install_fault))
     elif args.transaction:
         transaction(args.previous.resolve(), fail=args.fail, interrupt_cleanup=args.interrupt_cleanup)
     else:
