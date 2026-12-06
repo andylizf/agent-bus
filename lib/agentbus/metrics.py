@@ -1,4 +1,5 @@
 """Bounded board-owner telemetry and duration-weighted dashboard statistics."""
+import hashlib
 import json
 import os
 import re
@@ -69,7 +70,14 @@ def legacy_cards(value):
 
 @lru_cache(maxsize=2)
 def _legacy(path, size, mtime, host):
-    runs = {}
+    runs, closed = {}, []
+
+    def close(key, t):
+        run = runs.pop(key, None)
+        if run:
+            user, start, end, cards = run
+            closed.append((user, start, t if end is None else min(t, end), cards))
+
     with path.open("rb") as f:
         ceiling = 4 * 1024 * 1024
         if size > ceiling:
@@ -80,14 +88,27 @@ def _legacy(path, size, mtime, host):
                 r = json.loads(line)
                 if r["action"] not in ("up", "down") or not core.is_int(r["ts"]):
                     continue
-                key = r["user"], r["agent"]
+                agent = r["agent"]
+                key = r["user"], agent
                 if r["action"] == "down":
-                    runs.pop(key, None)
-                elif r["host"].split(".")[0] == host and core.is_int(r["until"]):
-                    runs[key] = r["ts"], r["until"], legacy_cards(r["gpus"])
+                    owner = r.get("owner")
+                    if owner:
+                        close((owner, agent), r["ts"])
+                    elif key in runs:
+                        close(key, r["ts"])
+                    else:
+                        matches = [entry for entry in runs if entry[1] == agent]
+                        if len(matches) == 1:
+                            close(matches[0], r["ts"])
+                elif r["host"].split(".")[0] == host:
+                    until = r.get("until")
+                    end = until if core.is_int(until) and until > 0 else None
+                    cards = legacy_cards(r["gpus"])
+                    close(key, r["ts"])
+                    runs[key] = key[0], r["ts"], end, cards
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
-    return runs
+    return [*closed, *runs.values()]
 
 
 def legacy_until(t):
@@ -96,13 +117,19 @@ def legacy_until(t):
     ends = defaultdict(dict)
     try:
         st = path.stat()
-        for (user, _), (start, end, cards) in _legacy(path, st.st_size, st.st_mtime_ns, core.HOST).items():
-            if start <= t < end:
+        for user, start, end, cards in _legacy(path, st.st_size, st.st_mtime_ns, core.HOST):
+            if start <= t and (end is None or t < end):
                 for i in cards:
-                    ends[i][user] = max(end, ends[i].get(user, 0))
+                    previous = ends[i].get(user, 0)
+                    ends[i][user] = None if end is None or previous is None else max(end, previous)
     except OSError:
         pass
     return ends
+
+
+def booking_key(bid):
+    """Correlate revisions without retaining the note-derived booking slug."""
+    return hashlib.sha256(bid.encode()).hexdigest()
 
 
 def collect_sample(board, sample, t):
@@ -129,7 +156,7 @@ def collect_sample(board, sample, t):
         accounts = [[u, mb, 2 if u in live[i] else 1 if u in old[i] else 0] for u, mb in sorted(holders.items())]
         cards.append([i, g["util"], g["mem_used"], accounts])
     rows = bookings.evaluate(board, t, record=False)
-    reservations = [[b["id"], b["revision"], lab_user(b["user"]), b["start"], b["end"], b["gpus"]]
+    reservations = [[booking_key(b["id"]), b["revision"], lab_user(b["user"]), b["start"], b["end"], b["gpus"]]
                     for b in rows if b["state"] == "standing" and b["start"] <= t < b["end"]]
     return cards, reservations
 
@@ -146,11 +173,10 @@ def summarize(samples, now, ngpus, ledger):
     by_gpu = defaultdict(list)
     # A retained latest revision contributes its exact interval. Older revisions observed by the
     # sampler contribute only up to the first sample in which they disappeared.
-    current = {b["id"]: b for b in ledger}
-    known = {(b["id"], b["revision"]) for b in ledger}
-    # The release shortens its immediate predecessor in place. Earlier revisions may have
-    # covered different GPUs, so their observed intervals still need to be accounted for.
-    known.update((b["id"], b["lineage"][0]) for b in ledger if b.get("released_from") and b.get("lineage"))
+    current = {booking_key(b["id"]): b for b in ledger}
+    known = {(key, b["revision"]) for key, b in current.items()}
+    # The charged interval replaces one revision. Earlier revisions can cover different GPUs.
+    known.update((key, b["released_revision"]) for key, b in current.items() if b.get("released_revision"))
     for b in ledger:
         a, z = max(begin, b["start"]), min(now, b["end"])
         if a < z:

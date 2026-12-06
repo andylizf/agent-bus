@@ -34,7 +34,7 @@ def display_fixture(now=T):
     entries = [dict(user="alice", state="running", **{"class": "scheduled"}, occupancy="live", idle=False,
                     protected=True, gpus=[0], started=now - H, until=now + 3600)]
     rows = [booking(0, "alice", now - H, now + H), booking(4, "bob", now + H, now + 3 * H, "pending"),
-            booking(6, "carol", now - H, now - 1800, "released")]
+            dict(booking(6, "carol", now - H, now - 1800, "lapsed"), released_from=now)]
     cards = [[i, 65 if i % 2 == 0 else 0, 22000, [["alice" if i < 4 else "bob", 20000, 2 if i < 4 else 1]]]
              for i in range(8)]
     idle = [[i, 0, 0, []] for i in range(8)]
@@ -43,10 +43,13 @@ def display_fixture(now=T):
     m = metrics.summarize([(t, cards if n % 14 < 5 else part if 12 <= t // H % 24 <= 23 else quiet)
                            for n, t in enumerate(range(now - 7 * 24 * H, now + 1, 300))],
                           now, 8, rows)
-    for row in m["bookings"].values():
-        row["remaining_gpu_h"] = 90
+    for user, remaining in metrics.budget_remaining(now, rows, {}, core.DEFAULT_LIMITS).items():
+        row = m["bookings"].setdefault(user, dict(booked_gpu_h=0, owner_present_pct=None))
+        row["remaining_gpu_h"] = remaining
     m["budget_gpu_h"] = 96
-    data = dict(t=now, host="fixture", model="B300", board="", entries=entries, bookings=rows, gpus=gpus, notices=[],
+    with patch.object(page, "lab_user", side_effect=lambda user: user):
+        reservations = page.public_bookings(rows, now)
+    data = dict(t=now, host="fixture", model="B300", board="", entries=entries, bookings=reservations, gpus=gpus, notices=[],
                 usage={0: [(now - 120, 56), (now - 60, 80)]}, metrics=m)
     page.apply_availability(data, {1: {"bob": now + 2 * H}})
     return data
@@ -79,7 +82,7 @@ class Aggregates(unittest.TestCase):
             old_card = [[0, 0, 0, []]]
             metrics.append(path, old, old_card)
             cards = [[0, 0, 42, [["alice", 0, 0]]]]
-            reservation = [["alice-1", "rev", "alice", T, T + H, [0]]]
+            reservation = [[metrics.booking_key("alice-1"), "rev", "alice", T, T + H, [0]]]
             metrics.append(path, T, cards, reservations=reservation)
             metrics.append(path, T + 60, cards)
             metrics.append(path, T + 120, cards, reservations=[])
@@ -94,10 +97,10 @@ class Aggregates(unittest.TestCase):
 
     def test_release_preserves_historical_gpus_from_earlier_narrowing(self):
         b = booking(0, "alice", T, T + 120, "lapsed")
-        b.update(revision="released", released_from=T + H, lineage=["narrow", "original"])
+        b.update(revision="released", released_from=T + H, released_revision="narrow")
         cards = [[i, 0, 1500, [["alice", 1024, 2]]] for i in range(2)]
-        samples = [[T, cards, [[b["id"], "original", "alice", T, T + H, [0, 1]]]],
-                   [T + 60, cards, [[b["id"], "narrow", "alice", T, T + H, [0]]]],
+        samples = [[T, cards, [[metrics.booking_key(b["id"]), "original", "alice", T, T + H, [0, 1]]]],
+                   [T + 60, cards, [[metrics.booking_key(b["id"]), "narrow", "alice", T, T + H, [0]]]],
                    [T + 180, cards, []], [T + 240, cards]]
         result = metrics.summarize(samples, T + 240, 2, [b])
         self.assertEqual(result["bookings"]["alice"], dict(booked_gpu_h=0.05, owner_present_pct=100))
@@ -136,6 +139,8 @@ class Display(unittest.TestCase):
         self.assertTrue(feed["gpus"][2]["display_context"])
         self.assertEqual(feed["free_now"], 5)
         self.assertEqual(feed["metrics"]["bookings"], data["metrics"]["bookings"])
+        alice = feed["metrics"]["bookings"]["alice"]
+        self.assertEqual((alice["booked_gpu_h"], alice["remaining_gpu_h"]), (1, 94))
 
     def test_graphics_context_requires_same_process_main_card_and_zero_util(self):
         proc = dict(pid=13, start_ticks=1, uid=1, mem=120, type="G")
@@ -192,8 +197,37 @@ class Collector(BusTest):
             self.assertFalse(ledger)
             self.assertNotIn("command-never-published", json.dumps(cards))
             with log.open("a") as f:
-                f.write(json.dumps(dict(action="down", ts=T, user="alice", agent="hidden")) + "\n")
+                f.write(json.dumps(dict(action="down", ts=T, user="sweeper", owner="alice", agent="hidden")) + "\n")
             self.assertEqual(metrics.legacy_until(T), {})
+            self.assertEqual(metrics.legacy_until(T - 1)[0]["alice"], T)
+
+    def test_unknown_v1_end_remains_registered_until_entry_owner_is_swept(self):
+        old = Path(self.env["AGENT_BUS_LEGACY_BOARD"])
+        old.mkdir()
+        log = old / "log.jsonl"
+        row = dict(action="up", user="alice", agent="legacy-id", host=core.HOST, ts=T - 10, gpus="0")
+        log.write_text(json.dumps(row) + "\n")
+        self.assertEqual(metrics.legacy_until(T + 900)[0]["alice"], None)
+        data = dict(t=T, entries=[], bookings=[], gpus=[gpu(0, {"alice": 4096})])
+        page.apply_availability(data, metrics.legacy_until(T))
+        self.assertEqual(data["gpus"][0]["old_board"], ["alice"])
+        self.assertTrue(data["gpus"][0]["eta_unknown"])
+        with log.open("a") as f:
+            f.write(json.dumps(dict(action="down", ts=T + 901, user="sweeper", agent="legacy-id")) + "\n")
+        self.assertEqual(metrics.legacy_until(T + 900)[0]["alice"], T + 901)
+        self.assertEqual(metrics.legacy_until(T + 901), {})
+
+    def test_sampler_history_omits_note_derived_booking_id(self):
+        raw = booking(0, "alice", T - H, T + H)
+        raw["id"] = "alice-sensitive-note-text"
+        with core.Board.from_conf() as board, \
+                patch.object(metrics.bookings, "evaluate", return_value=[raw]), \
+                patch.object(page, "lab_user", side_effect=lambda user: user):
+            cards, reservations = metrics.collect_sample(board, {"gpus": []}, T)
+        metrics.append(metrics.history_dir(), T, cards, reservations=reservations)
+        row, = metrics.read(metrics.history_dir(), T)
+        self.assertEqual(row[2][0][0], metrics.booking_key(raw["id"]))
+        self.assertNotIn(raw["id"], json.dumps(row))
 
 
 if __name__ == "__main__":

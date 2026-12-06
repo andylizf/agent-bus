@@ -196,10 +196,10 @@ def apply_availability(data, old, k=4):
         use = in_use(gpu)
         unknown = (not gpu["available"] or gpu.get("unattributed") or gpu.get("exited")
                    or any(e["state"] == "needs-reconcile" or e["occupancy"] != "live" for e in entries)
-                   or any(e["until"] <= now for e in live)
+                   or any(e["until"] <= now for e in live) or None in old_users.values()
                    or any(u not in live_users and u not in old_users for u in gpu["users"])
                    or (use and not gpu["users"] and not live))
-        end = max([now, *(e["until"] for e in live), *old_users.values()])
+        end = max([now, *(e["until"] for e in live), *(end for end in old_users.values() if end is not None)])
         gpu["eta_unknown"] = bool(unknown)
         gpu["expected_release"] = end if end > now and not unknown else None
         standing, pending = [], []
