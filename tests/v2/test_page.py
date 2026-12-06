@@ -62,7 +62,7 @@ class Page(unittest.TestCase):
         code, body = self.get(port)
         self.assertEqual(code, 200)
         for s in ("Hanken Grotesk", "Scheduled run", "Backfill run", "Scheduled · backfill now",
-                  "Standing", "Pending", "Objected", "Lapsed", "carol: Class deadline", "erin", "Not on board",
+                  "Standing", "Pending", "Objected", "Lapsed", "carol", "erin", "Not on board",
                   "now-line", "sw-night", "spark-line", "22.5 GiB", "bus book", 'name="robots"',
                   "15 min by default, 10 min minimum", 'class="tag scheduled"', 'class="tag backfill"'):
             self.assertIn(s, body)
@@ -77,9 +77,7 @@ class Page(unittest.TestCase):
         self.assertNotIn("private-run-id", body)
         self.assertNotIn("booking-0-hidden", body)
         self.assertNotIn("/private/work.py", body)
-        self.assertIn("[redacted]", body)
-        for note in ("<img src=x onerror=alert(1)>", "192.0.2.10", "2001:db8::1", "hf.example.com", "srun train"):
-            self.assertEqual(page.public_note(note), "[redacted]")
+        self.assertNotIn("Class deadline", body)
 
     def test_telemetry_keeps_unattributed_gpus_out_of_free_count(self):
         data = sample()
@@ -216,7 +214,7 @@ class Page(unittest.TestCase):
         data["entries"][0].update(command="python /private/work.py", note="private-token", id="hidden")
         data["bookings"][0]["id"] = "private-booking"
         feed = page.public_feed(data)
-        self.assertEqual(set(feed), {"t", "board", "gpus", "entries", "bookings"})
+        self.assertEqual(set(feed), {"t", "board", "gpus", "entries", "bookings", "model"})
         self.assertEqual(set(feed["gpus"][0]), {"gpu", "mem_mb", "total_mb", "util", "users", "available"})
         self.assertEqual(set(feed["entries"][0]), {"gpus", "user", "started", "until", "kind", "state"})
         self.assertEqual(set(feed["bookings"][0]), {"gpus", "user", "start", "end", "state", "objection_close"})
@@ -225,7 +223,7 @@ class Page(unittest.TestCase):
         self.assertEqual([entry["kind"] for entry in feed["entries"]], ["backfill", "scheduled", "backfill"])
         self.assertEqual(feed["bookings"][0]["state"], "standing")
         for private in ("192.0.2.10", "password", "/private/work.py", "private-token", "private-booking",
-                        "Class deadline", "gpuhost", "Fake GPU"):
+                        "Class deadline", "gpuhost"):
             self.assertNotIn(private, json.dumps(feed))
 
     def test_only_get_root_is_served(self):
@@ -268,7 +266,7 @@ class Page(unittest.TestCase):
         code, body = self.get(port)
         self.assertEqual(code, 200)
         self.assertIn("refresh failed", body)
-        self.assertIn("Training", body)
+        self.assertIn('aria-label="GPU 0, In use"', body)
         self.assertNotIn("/private/nvidia-smi", body)
 
 

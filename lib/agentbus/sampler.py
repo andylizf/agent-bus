@@ -205,7 +205,7 @@ def _lock():
 
 
 def run(lock_fd=None):
-    from . import bookings, sampler_rollout
+    from . import bookings, metrics, sampler_rollout
 
     if sampler_rollout.resume() and lock_fd is None:
         return
@@ -225,6 +225,9 @@ def run(lock_fd=None):
         delay = period
         idle_path = snapshot_dir() / "booking-idle.json"
         idle = core.read_private(idle_path) or {}
+        history = metrics.history_dir()
+        last_bucket = -1
+        last_reservations = None
         while True:
             started = mono()
             try:
@@ -250,6 +253,15 @@ def run(lock_fd=None):
                                                            core.now(), min(30, max(2, 3 * period)))
                                 idle["pin"] = pin
                                 core.write_private(idle_path, idle)
+                                stamp = core.now()
+                                bucket = stamp // metrics.CADENCE
+                                if board.creator == core.UID and bucket > last_bucket:
+                                    cards, reservations = metrics.collect_sample(board, sample, stamp)
+                                    new_day = last_bucket * metrics.CADENCE // metrics.DAY != stamp // metrics.DAY
+                                    changed = new_day or reservations != last_reservations
+                                    core.private_dir(history.name)
+                                    metrics.append(history, stamp, cards, reservations=reservations if changed else None)
+                                    last_bucket, last_reservations = bucket, reservations
                     except (OSError, core.Refused) as e:
                         idle = {}
                         print(f"bus sampler: idle bookings: {e}", file=sys.stderr, flush=True)

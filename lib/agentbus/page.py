@@ -13,30 +13,14 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 
 from . import bookings as bk
-from . import core, sampler
-from .board_view import HISTORY, PAST, ROBOTS, clock, render
+from . import core, metrics, sampler
+from .board_view import HISTORY, PAST, ROBOTS, clock, in_use, render
 
 THREADS = 16
 CONN_DEADLINE_S = 15.0
 REFRESH_S = 20.0
 NETID = re.compile(r"[a-z][a-z0-9]{1,15}\Z")
-BOOKING_STATES = {"standing", "pending", "conflicting", "objected", "over-budget", "lapsed", "invalid"}
-
-# Free text can contain anything. Withhold a note that resembles a path, network address, credential or command.
-PRIVATE_TEXT = re.compile(
-    r"[/\\=@\x60|$<>;&]|\b(?:[a-z][a-z0-9_-]*\.)+(?:[a-z]{2,}|local)\b|"
-    r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[\da-f]{0,4}:){2,}[\da-f]{0,4}|"
-    r"\b(?:token|secret|credentials?|bearer|password|passwd|passphrase|api[-_ ]?key|private[-_ ]?key)\b|"
-    r"\b(?:cmd|command)\s*:|\b(?:srun|sbatch|curl|wget|scp|ssh|bash|sh|zsh|python[23]?|torchrun|uv run|git|make)\s+\S|"
-    r"(?<!\w)--[a-z]|\b[a-z0-9_+.-]{24,}\b",
-    re.IGNORECASE,
-)
-
-
-def public_note(note):
-    note = " ".join((note or "").split())
-    return "[redacted]" if PRIVATE_TEXT.search(note) else note
-
+BOOKING_STATES = {"standing", "pending", "conflicting", "objected", "over-budget", "lapsed", "released", "invalid"}
 
 @lru_cache(maxsize=256)
 def lab_user(user):
@@ -53,10 +37,20 @@ def lab_user(user):
 
 def gpu_view():
     sample = sampler.read_or_direct()
+    cards = (sample or {}).get("gpus", [])
+    main = {}
+    for card in cards:
+        if card["state"] != "ok":
+            continue
+        for proc in card["procs"]:
+            if proc.get("type") in ("C", "C+G") or (proc["mem"] or 0) >= 256:
+                key = (proc["pid"], proc.get("start_ticks"), proc.get("uid"))
+                main.setdefault(key, set()).add(card["index"])
     models, gpus = set(), []
-    for gpu in (sample or {}).get("gpus", []):
+    for gpu in cards:
         models.add((gpu["model"].removeprefix("NVIDIA ").split() or ["GPU"])[0])
         users = {}
+        display = False
         exited_count = exited_mb = 0
         for proc in gpu["procs"]:
             uid = None if proc.get("exited") else sampler.process_uid(proc)
@@ -64,11 +58,19 @@ def gpu_view():
                 exited_count += 1
                 exited_mb += proc["mem"] or 0
                 continue
+            key = (proc["pid"], proc.get("start_ticks"), proc.get("uid"))
+            if (uid is not None and proc.get("type") == "G" and proc["mem"] is not None
+                    and proc["mem"] < 256 and gpu["util"] == 0 and len(gpu["procs"]) == 1
+                    and main.get(key, set()) - {gpu["index"]}):
+                display = True
+                continue
             user = lab_user(core.owner_name(uid) if uid is not None else None)
             users[user] = users.get(user, 0) + (proc["mem"] or 0)
         gpus.append(dict(gpu=gpu["index"], mem_mb=gpu["mem_used"] or 0, total_mb=gpu["mem_total"] or 0,
                          util=gpu["util"], users=users, available=gpu["state"] == "ok",
                          unattributed=bool(sampler.unattributed(gpu)), source=sample["source"]))
+        if display:
+            gpus[-1]["display_context"] = True
         if exited_count:
             gpus[-1]["exited"] = dict(count=exited_count, mem_mb=exited_mb)
     model = models.pop() if len(models) == 1 else "GPU"
@@ -118,16 +120,17 @@ def public_entries(entries, bookings):
                      and b["active"] and set(e["gpus"]) <= set(b["gpus"]))
         output.append(dict(user=lab_user(e["user"]), gpus=e["gpus"], started=e["started"], until=e["until"],
                            state=e["state"], occupancy=e["occupancy"], idle=bool(e.get("idle")), protected=protected,
-                           note=public_note(e.get("note")), **{"class": e["class"]}))
+                           **{"class": e["class"]}))
     return output
 
 
 def public_bookings(bookings, now):
     return [
-        dict(user=lab_user(b["user"]), gpus=b["gpus"], start=b["start"], end=b["end"], state=b["state"],
-             objection_close=b.get("objection_close"), note=public_note(b.get("note")),
-             objections=[dict(user=lab_user(o["user"]), reason=public_note(o["reason"])) for o in b["objections"]])
-        for b in bookings if b["state"] in BOOKING_STATES and now - PAST < b["end"] and b["start"] < now + 7 * 86400
+        dict(user=lab_user(b["user"]), gpus=b["gpus"], start=b["start"], end=b["end"],
+             state="released" if b["state"] == "lapsed" and b.get("released_from") else b["state"],
+             objection_close=b.get("objection_close"),
+             objections=[dict(user=lab_user(o["user"])) for o in b["objections"]])
+        for b in bookings if b["state"] in BOOKING_STATES and now - PAST < b.get("released_from", b["end"]) and b["start"] < now + 7 * 86400
     ]
 
 
@@ -135,6 +138,8 @@ def collect(conf, *, history=True):
     now = core.now()
     data = dict(t=now, host=core.HOST, board="", model="GPUs", entries=[], bookings=[], gpus=[], notices=[])
     ngpus = 0
+    ledger, remaining = [], {}
+    cap = core.DEFAULT_LIMITS["budget_gpu_h"]
     try:
         with core.Board.from_conf(conf) as b:
             if not b.ok or b.pending:
@@ -143,6 +148,12 @@ def collect(conf, *, history=True):
             entries = bk.entries_with_occupancy(b)
             seen = (core.read_private(bk.seen_file(b)) or {}).get("slots", {})
             bookings = bk.evaluate(b, now, seen=seen, entries=entries, record=False)
+            cap = b.limits["budget_gpu_h"]
+            ledger = [dict(row, user=lab_user(row["user"])) for row in bookings
+                      if row["state"] in ("standing", "lapsed") and row["start"] < now
+                      and row["end"] > now - metrics.WEEK]
+            carried = {user: bk.previous_usage(b, now, user) for user in b.origin.get("usage", {})}
+            remaining = {lab_user(u): v for u, v in metrics.budget_remaining(now, bookings, carried, b.limits).items()}
             data.update(board=b.path, entries=public_entries(entries, bookings),
                         bookings=public_bookings(bookings, now))
             if b.warnings:
@@ -159,9 +170,59 @@ def collect(conf, *, history=True):
     for g in range(ngpus):
         indexed.setdefault(g, dict(gpu=g, available=False, users={}, util=None, mem_mb=0, total_mb=0))
     data["gpus"] = [indexed[g] for g in sorted(indexed)]
+    apply_availability(data, metrics.legacy_until(now))
+    data["metrics"] = metrics.summarize(metrics.read(metrics.history_dir(), now), now, ngpus, ledger)
+    budget = data["metrics"]["bookings"]
+    for user in sorted(set(remaining) | set(budget) | (set(data["metrics"]["accounts"]) - {"Unknown user"})):
+        budget.setdefault(user, dict(booked_gpu_h=0, owner_present_pct=None))
+        budget[user]["remaining_gpu_h"] = remaining.get(user, cap)
+    data["metrics"]["budget_gpu_h"] = cap
     if history:
         data["usage"] = usage_history(now)
     return data
+
+
+def apply_availability(data, old, k=4):
+    """Forecast the next instant with k unclaimed GPUs using known end times and standing windows."""
+    now = data["t"]
+    availability, event_times = [], {now}
+    for gpu in data["gpus"]:
+        i = gpu["gpu"]
+        entries = [e for e in data["entries"] if i in e["gpus"]]
+        live = [e for e in entries if e["occupancy"] == "live" and e["state"] != "needs-reconcile"]
+        live_users = {e["user"] for e in live}
+        old_users = {u: end for u, end in old.get(i, {}).items() if u in gpu["users"] and u not in live_users}
+        gpu["old_board"] = sorted(old_users)
+        use = in_use(gpu)
+        unknown = (not gpu["available"] or gpu.get("unattributed") or gpu.get("exited")
+                   or any(e["state"] == "needs-reconcile" or e["occupancy"] != "live" for e in entries)
+                   or any(e["until"] <= now for e in live)
+                   or any(u not in live_users and u not in old_users for u in gpu["users"])
+                   or (use and not gpu["users"] and not live))
+        end = max([now, *(e["until"] for e in live), *old_users.values()])
+        gpu["eta_unknown"] = bool(unknown)
+        gpu["expected_release"] = end if end > now and not unknown else None
+        standing, pending = [], []
+        for b in data["bookings"]:
+            if i not in b["gpus"] or b["end"] <= now:
+                continue
+            if b["state"] == "standing":
+                standing.append((max(b["start"], b["objection_close"] or b["start"]), b["end"], b["user"]))
+            elif b["state"] == "pending":
+                pending.append((b["start"], b["end"], b["user"]))
+        gpu["standing"] = min(standing, default=None)
+        gpu["pending"] = min(pending, default=None)
+        gpu["reserved"] = any(a <= now < z for a, z, _ in standing)
+        if not unknown:
+            windows = [(a, z) for a, z, _ in standing if a < z]
+            availability.append((end, windows))
+            event_times.add(end)
+            event_times.update(z for _, z in windows)
+    def free(t):
+        return sum(end <= t and not any(a <= t < z for a, z in windows) for end, windows in availability)
+
+    data["free_now"] = free(now)
+    data["next_four"] = next((t for t in sorted(event_times) if free(t) >= k), None)
 
 
 def public_feed(data):
@@ -181,13 +242,26 @@ def public_feed(data):
             gpus[-1].update(source=gpu["source"], unattributed=gpu["unattributed"])
         if gpu.get("exited"):
             gpus[-1]["exited"] = gpu["exited"]
+        for key in ("display_context", "eta_unknown", "expected_release", "reserved"):
+            if key in gpu:
+                gpus[-1][key] = gpu[key]
+        if gpu.get("old_board"):
+            gpus[-1]["old_board"] = [netid(u) for u in gpu["old_board"]]
+        for key in ("standing", "pending"):
+            if gpu.get(key):
+                a, z, u = gpu[key]
+                gpus[-1][key] = [a, z, netid(u)]
     entries = [dict(user=netid(entry["user"]), gpus=entry["gpus"], started=entry["started"], until=entry["until"],
                     state=entry["state"], kind="scheduled" if entry["protected"] else "backfill")
                for entry in data["entries"]]
     bookings = [dict(user=netid(booking["user"]), gpus=booking["gpus"], start=booking["start"], end=booking["end"],
                      state=booking["state"], objection_close=booking["objection_close"])
                 for booking in data["bookings"] if booking["state"] in BOOKING_STATES]
-    return dict(t=data["t"], board=data["board"], gpus=gpus, entries=entries, bookings=bookings)
+    result = dict(t=data["t"], board=data["board"], gpus=gpus, entries=entries, bookings=bookings)
+    for key in ("model", "free_now", "next_four", "metrics"):
+        if key in data:
+            result[key] = data[key]
+    return result
 
 
 class Page:

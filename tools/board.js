@@ -27,7 +27,7 @@ const kindOf = entry => entry.kind === "scheduled" ? "scheduled" : "backfill";
 const kindLabel = entry => kindOf(entry) === "scheduled" ? "Scheduled" : "Backfill";
 
 const UNKNOWN = "Unknown user";
-const occupantWarnings = { off: "Not on board", unknown: "Owner unknown", unresolved: "Run attribution unresolved" };
+const occupantWarnings = { off: "Not on board", unknown: "Owner unknown", unresolved: "Run attribution unresolved", old: "On old board" };
 const IN_USE_MB = 2048;  // a CUDA context alone stays below this; more memory, or any utilization, is someone's work
 const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.exited || gpu.mem_mb > IN_USE_MB || gpu.util > 0;
 
@@ -35,21 +35,26 @@ const inUse = gpu => Object.keys(gpu.users).length > 0 || gpu.exited || gpu.mem_
 function gpuStatus(gpu, entries) {
   if (!gpu.available) return ["unknown", "Unavailable"];
   if (gpu.unattributed) return ["unattributed", "In use, owner unknown"];
-  if (!inUse(gpu)) return entries.length ? ["claimed", "Claimed"] : ["free", "Free"];
+  if (!inUse(gpu)) {
+    if (entries.length) return ["claimed", "Claimed"];
+    return gpu.reserved ? ["reserved", "Reserved"] : ["free", "Free"];
+  }
   const users = Object.keys(gpu.users).filter(user => user !== UNKNOWN);
   if (!users.length) {
     if (!Object.keys(gpu.users).length && gpu.exited) return ["busy", "In use · process exited"];
     return ["unattributed", "In use, owner unknown"];
   }
-  const kinds = users.map(user => occupantKind(user, entries));
+  const kinds = users.map(user => occupantKind(user, entries, gpu.old_board));
   if (kinds.includes("off")) return ["offboard", "Not on board"];
   if (Object.hasOwn(gpu.users, UNKNOWN)) return ["unattributed", "In use, some owners unknown"];
   if (kinds.includes("unresolved")) return ["unresolved", occupantWarnings.unresolved];
+  if (kinds.every(kind => kind === "old")) return ["old", occupantWarnings.old];
   return ["busy", "In use"];
 }
 
-function occupantKind(user, entries) {
+function occupantKind(user, entries, old = []) {
   if (user === UNKNOWN) return "unknown";
+  if (old.includes(user)) return "old";
   const mine = entries.filter(entry => entry.user === user);
   if (!mine.length) return "off";
   const active = mine.filter(entry => entry.state !== "needs-reconcile");
@@ -78,7 +83,7 @@ function tile(gpu, entries, slots, now) {
   const exitedMb = gpu.exited?.mem_mb || 0;
   const colour = user => user === UNKNOWN ? "var(--crit)" : slots.get(user);
   let occupants = users.map(([user, mb]) => {
-    const kind = occupantKind(user, entries);
+    const kind = occupantKind(user, entries, gpu.old_board);
     const warning = occupantWarnings[kind];
     const flag = warning ? `<span class="flag">${warning}</span>` : "";
     return `
@@ -88,6 +93,7 @@ function tile(gpu, entries, slots, now) {
   if (state === "unattributed" && !users.length) occupants = `
     <li class="who unknown"><span class="dot" style="--c:var(--crit)"></span>
       <span class="name">No process listed</span><span class="flag">Owner unknown</span></li>`;
+  if (gpu.display_context) occupants += '<li class="hint">display context</li>';
   if (gpu.exited) {
     const count = gpu.exited.count;
     const name = count === 1 ? "Exited process" : `${count} exited processes`;
@@ -96,7 +102,7 @@ function tile(gpu, entries, slots, now) {
   let segments = "";
   if (gpu.total_mb) {
     segments = users.filter(([, mb]) => mb).map(([user, mb]) => `
-    <span class="seg ${occupantKind(user, entries)}" style="width:${100 * mb / gpu.total_mb}%;--c:${colour(user)}"
+    <span class="seg ${occupantKind(user, entries, gpu.old_board)}" style="width:${100 * mb / gpu.total_mb}%;--c:${colour(user)}"
       title="${esc(user)}: ${gib(mb)} GiB"></span>`).join("");
     if (exitedMb) segments += `
     <span class="seg" style="width:${100 * exitedMb / gpu.total_mb}%;--c:var(--muted)"
@@ -122,6 +128,15 @@ function tile(gpu, entries, slots, now) {
     tasks.push(`<div class="task"><div class="task-meta">${owner(user)}
       <span class="tag warn">Held for reconciliation</span>
       <span>${count} ${count === 1 ? "entry" : "entries"}</span></div></div>`);
+  }
+  if (gpu.expected_release) tasks.push(`<p class="hint">Expected release ${readableTime(gpu.expected_release, now)} ET</p>`);
+  else if (gpu.eta_unknown && gpu.available) tasks.push('<p class="hint">ETA unknown</p>');
+  for (const state of ["standing", "pending"]) {
+    if (!gpu[state]) continue;
+    const [start, end, user] = gpu[state];
+    tasks.push(`<div class="task"><div class="task-meta"><b>${esc(user)}</b>
+      <span class="tag ${state}">${stateText(state)} booking</span>
+      <span class="until">${windowText(start, end, now)}</span></div></div>`);
   }
   const scheduled = active.some(entry => kindOf(entry) === "scheduled");
   const role = scheduled ? " has-scheduled" : active.length ? " backfill-only" : "";
@@ -181,8 +196,8 @@ function calendar(data, slots) {
         detail: entry.until ? windowText(a, entry.until, now) : "End unknown" });
     }
     for (const [user, mb] of grouped(gpu)) {
-      const label = occupantWarnings[occupantKind(user, entries)];
-      if (label) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg", label,
+      const label = occupantWarnings[occupantKind(user, entries, gpu.old_board)];
+      if (label && label !== occupantWarnings.old) items.push({ a: now, b: now + 3 * HOUR, user, type: "unreg", label,
         detail: `${gib(mb)} GiB on GPU ${gpu.gpu}, end unknown` });
     }
     if (gpu.available && gpuStatus(gpu, entries)[0] === "unattributed" && !Object.keys(gpu.users).length) items.push({ a: now, b: now + 3 * HOUR,
@@ -226,16 +241,63 @@ function bookings(data, slots) {
     <tbody>${rows}</tbody></table></div>`;
 }
 
+function weekly(data) {
+  const m = data.metrics;
+  if (!m) return "";
+  const num = (value, unit = "") => value == null ? "–" : Number(value) + unit;
+  const table = (heads, rows) => rows.length ? '<div class="table-scroll"><table><thead><tr>' +
+    heads.map(h => `<th>${esc(h)}</th>`).join("") + "</tr></thead><tbody>" +
+    rows.map(row => "<tr>" + row.map(v => `<td>${esc(v)}</td>`).join("") + "</tr>").join("") +
+    '</tbody></table></div>' : '<p class="hint">No observations.</p>';
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const heat = m.heatmap.map((row, i) => `<tr><th scope="row">${days[i]}</th>` + row.map(value => {
+    const label = num(value, "%");
+    const style = value == null ? "" : `background:color-mix(in srgb, var(--accent) ${Number(value)}%, var(--wash))`;
+    return `<td style="${style}" aria-label="${label}" title="${label}"></td>`;
+  }).join("") + "</tr>").join("");
+  const hours = Array.from({ length: 24 }, (_, i) => `<th scope="col">${String(i).padStart(2, "0")}</th>`).join("");
+  const periods = [...m.busy_periods].reverse().map(([a, b]) => `<li>${windowText(a, b, data.t)} ET</li>`).join("");
+  const accounts = Object.entries(m.accounts).map(([u, r]) =>
+    [u, num(r.gpu_h), num(r.util_gpu_h), num(r.zero_gpu_h), num(r.registered_pct, "%"), num(r.old_pct, "%")]);
+  const reservations = Object.entries(m.bookings).map(([u, r]) =>
+    [u, num(r.booked_gpu_h), num(r.owner_present_pct, "%"), num(r.remaining_gpu_h)]);
+  return `<div class="sec-head"><h2 id="h-week">Past 7 days</h2><p>${num(m.observed_gpu_h)} GPU-h observed</p></div>
+    <div class="summary">
+    <span class="chip">Occupied <b>${num(m.occupied_pct, "%")}</b></span>
+    <span class="chip">Util <b>${num(m.util_pct, "%")}</b></span>
+    <span class="chip">Held at 0% <b>${num(m.held_zero_gpu_h)} GPU-h</b></span></div>
+    <div class="week-grid"><div><h3>Occupancy by hour (ET)</h3><div class="table-scroll">
+    <table class="heatmap" aria-label="Occupancy by weekday and hour"><thead><tr><th>ET</th>${hours}</tr></thead>
+    <tbody>${heat}</tbody></table></div><p class="hint">0% light · 100% dark · blank if unobserved</p></div>
+    <div><h3>All-${data.gpus.length}-busy periods</h3>
+    <p class="hint">${Number(m.busy_count)} periods · ${num(m.busy_hours)} h</p>
+    ${m.busy_count > m.busy_periods.length ? `<p class="hint">Latest ${m.busy_periods.length}</p>` : ""}
+    ${periods ? `<ol>${periods}</ol>` : '<p class="hint">No observed periods.</p>'}</div></div>
+    <h3>Per account</h3>
+    ${table(["Account", "GPU-h", "Util-weighted GPU-h", "Held at 0% GPU-h", "Registered share", "On old board"], accounts)}
+    <h3>Booking usage</h3>
+    ${table(["Account", "Booked GPU-h", "Owner present", `${num(m.budget_gpu_h)} GPU-h budget remaining`], reservations)}`;
+}
+
 function render(data) {
   const slots = colors(data);
   const entries = gpu => data.entries.filter(entry => entry.gpus.includes(gpu));
-  const free = data.gpus.filter(g => gpuStatus(g, entries(g.gpu))[0] === "free").length;
+  const free = data.free_now ?? data.gpus.filter(g => gpuStatus(g, entries(g.gpu))[0] === "free").length;
   const upcoming = data.bookings.filter(b => b.start > data.t).length;
   const source = data.gpus.find(gpu => gpu.source)?.source;
-  el("gpu-count").textContent = `${data.gpus.length} GPUs${source ? ` · ${source}` : ""}`;
+  el("gpu-count").textContent = data.model ? `${data.model} ×${data.gpus.length}` :
+    `${data.gpus.length} GPUs${source ? ` · ${source}` : ""}`;
+  const next = data.next_four == null ? "ETA unknown" : data.next_four <= data.t ? "now" :
+    readableTime(data.next_four, data.t) + " ET";
+  const forecast = data.next_four === undefined ?
+    `<span class="chip"><b>${upcoming}</b> booking${upcoming === 1 ? "" : "s"} ahead</span>` :
+    `<span class="chip">Next 4-GPU window <b>${next}</b></span>`;
   el("summary").innerHTML = `<span class="chip free"><b>${free}</b> of ${data.gpus.length} free</span>
-    <span class="chip"><b>${upcoming}</b> booking${upcoming === 1 ? "" : "s"} ahead</span>${warnings(data, entries)}`;
+    ${forecast}${warnings(data, entries)}`;
   el("tiles").innerHTML = data.gpus.map(g => tile(g, entries(g.gpu), slots, data.t)).join("");
+  const week = el("week-section");
+  week.innerHTML = weekly(data);
+  week.hidden = !data.metrics;
   el("calendar").innerHTML = calendar(data, slots);
   el("bookings").innerHTML = bookings(data, slots);
   el("board-path").innerHTML = data.board ? ` · <code>${esc(data.board)}</code>` : "";

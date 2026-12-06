@@ -25,7 +25,8 @@ function render(data) {
   const html = elements.get("tiles").innerHTML;
   const tiles = {};
   for (const m of html.matchAll(/<article class="tile[^"]*" aria-label="GPU (\d+),[\s\S]*?<\/article>/g)) tiles[m[1]] = m[0];
-  return { tiles, summary: elements.get("summary").innerHTML, calendar: elements.get("calendar").innerHTML };
+  return { tiles, summary: elements.get("summary").innerHTML, calendar: elements.get("calendar").innerHTML,
+    weekly: elements.get("week-section").innerHTML, bookings: elements.get("bookings").innerHTML };
 }
 
 const gpu = (id, mem_mb, util, users) => ({ gpu: id, mem_mb, util, total_mb: TOTAL, users, available: true });
@@ -154,4 +155,37 @@ test("reconciliation holds outlive the estimated end", () => {
   const active = render(data).tiles[1];
   assert.match(active, /aria-label="GPU 1, In use"/);
   assert.doesNotMatch(active, /Run attribution unresolved/);
+});
+
+test("weekly metrics, availability, and both display fixes use the feed projection", () => {
+  const data = reading();
+  data.free_now = 1;
+  data.next_four = T + 3 * H;
+  data.gpus[2].old_board = ["carol"];
+  data.gpus[3].display_context = true;
+  data.gpus[0].standing = [T - H, T + 3 * H, "alice"];
+  data.gpus[1].pending = [T + H, T + 3 * H, "bob"];
+  data.bookings.push({ user: "bob", start: T - H, end: T - 1800, gpus: [3], state: "released" });
+  data.metrics = {
+    observed_gpu_h: 10, occupied_pct: 50, util_pct: 20, held_zero_gpu_h: 2,
+    heatmap: Array.from({ length: 7 }, () => [null, 50, ...Array(22).fill(0)]),
+    busy_count: 1, busy_hours: 0.5, busy_periods: [[T - H, T - 1800]],
+    accounts: { alice: { gpu_h: 5, util_gpu_h: 2, zero_gpu_h: 2, registered_pct: 80, old_pct: 10 } },
+    bookings: { alice: { booked_gpu_h: 2, owner_present_pct: 75, remaining_gpu_h: 94 } },
+    budget_gpu_h: 96,
+  };
+  const result = render(data);
+  assert.match(result.summary, /Next 4-GPU window <b>[^<]*\d\d:\d\d ET<\/b>/);
+  assert.match(result.tiles[2], /aria-label="GPU 2, On old board"/);
+  assert.match(result.tiles[3], /aria-label="GPU 3, Free"/);
+  assert.match(result.tiles[3], /display context/);
+  assert.match(result.tiles[0], /Standing booking/);
+  assert.match(result.tiles[1], /Pending booking/);
+  assert.doesNotMatch(result.summary, /not on board/);
+  assert.match(result.weekly, /Past 7 days/);
+  assert.match(result.weekly, /aria-label="50%"/);
+  assert.match(result.weekly, /Registered share/);
+  assert.match(result.weekly, /96 GPU-h budget remaining/);
+  assert.match(result.weekly, /<td>75%<\/td><td>94<\/td>/);
+  assert.match(result.bookings, /Released/);
 });

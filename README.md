@@ -365,6 +365,13 @@ current path. Use GPFS only if all authors can access the destination.
 
 The [B300 board](https://b300-board.github.io/) polls the [public feed](https://cc.zhifei.li/b300/board.json)
 every 15 seconds. The feed contains GPU memory and utilization, the NetID of everyone with a process on a GPU, run windows and booking states.
+The board owner's sampler stores one compact reading per minute for the weekly dashboard on both pages.
+The history rotates by UTC day and keeps at most eight files of 768 KiB each. Weekly utilization weights samples by
+time, caps each gap at six minutes, and apportions shared-card utilization by memory for processes holding at
+least 1 GiB. The heatmap uses Eastern time. Registrations match a GPU and account on either board, with v2 taking
+precedence. The dashboard builds history after the owner starts the sampler. The pages display account names,
+measurements and board states.
+
 The page shows the [latest snapshot](https://b300-board.github.io/snapshot.html) if the feed fails and marks
 readings stale after two minutes.
 

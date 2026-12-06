@@ -59,7 +59,8 @@ def occupants(g):
 
 
 UNKNOWN = "Unknown user"
-OCCUPANT_WARNINGS = {"off": "Not on board", "unknown": "Owner unknown", "unresolved": "Run attribution unresolved"}
+OCCUPANT_WARNINGS = {"off": "Not on board", "unknown": "Owner unknown", "unresolved": "Run attribution unresolved",
+                     "old": "On old board"}
 
 
 def in_use(g):
@@ -73,26 +74,32 @@ def gpu_status(g, entries):
     if g.get("unattributed"):
         return "unattributed", "In use, owner unknown"
     if not in_use(g):
-        return ("claimed", "Claimed") if entries else ("free", "Free")
+        if entries:
+            return "claimed", "Claimed"
+        return ("reserved", "Reserved") if g.get("reserved") else ("free", "Free")
     named = [u for u in g["users"] if u != UNKNOWN]
     if not named:
         if not g["users"] and g.get("exited"):
             return "busy", "In use · process exited"
         return "unattributed", "In use, owner unknown"
-    kinds = {occupant_kind(u, entries) for u in named}
+    kinds = {occupant_kind(u, entries, g.get("old_board", ())) for u in named}
     if "off" in kinds:
         return "offboard", "Not on board"
     if UNKNOWN in g["users"]:
         return "unattributed", "In use, some owners unknown"
     if "unresolved" in kinds:
         return "unresolved", OCCUPANT_WARNINGS["unresolved"]
+    if kinds == {"old"}:
+        return "old", OCCUPANT_WARNINGS["old"]
     return "busy", "In use"
 
 
-def occupant_kind(user, entries):
+def occupant_kind(user, entries, old=()):
     """How a user's GPU use relates to the entries for that GPU."""
     if user == UNKNOWN:
         return "unknown"
+    if user in old:
+        return "old"
     mine = [e for e in entries if e["user"] == user]
     if not mine:
         return "off"
@@ -141,7 +148,7 @@ def tile(g, entries, slot, usage, now, span_s):
         for u, mb in occ:
             if mb:
                 colour = "var(--crit)" if u == UNKNOWN else f"var(--u{slot[u]})"
-                segs.append(f'<span class="seg {occupant_kind(u, mine)}" style="width:{100 * mb / total:.2f}%;--c:{colour}" '
+                segs.append(f'<span class="seg {occupant_kind(u, mine, g.get("old_board", ()))}" style="width:{100 * mb / total:.2f}%;--c:{colour}" '
                             f'title="{esc(u)}: {gib(mb):.1f} GiB"></span>')
         if exited_mb:
             segs.append(f'<span class="seg" style="width:{100 * exited_mb / total:.2f}%;--c:var(--muted)" '
@@ -152,12 +159,14 @@ def tile(g, entries, slot, usage, now, span_s):
                         f'title="No process listed: {gib(g["mem_mb"] - listed):.1f} GiB"></span>')
     who = []
     for u, mb in occ:
-        kind = occupant_kind(u, mine)
+        kind = occupant_kind(u, mine, g.get("old_board", ()))
         colour = "var(--crit)" if u == UNKNOWN else f"var(--u{slot[u]})"
         flag = f'<span class="flag">{OCCUPANT_WARNINGS[kind]}</span>' if kind in OCCUPANT_WARNINGS else ""
         memory = f"{gib(mb):.1f} GiB" if mb else ""
         who.append(f'<li class="who {kind}"><span class="dot" style="--c:{colour}"></span>'
                    f'<span class="name">{esc(u)}</span><span class="mem">{memory}</span>{flag}</li>')
+    if g.get("display_context"):
+        who.append('<li class="hint">display context</li>')
     if state == "unattributed" and not occ:
         who.append('<li class="who unknown"><span class="dot" style="--c:var(--crit)"></span>'
                    '<span class="name">No process listed</span><span class="flag">Owner unknown</span></li>')
@@ -181,15 +190,24 @@ def tile(g, entries, slot, usage, now, span_s):
             until = span(e["started"], e["until"], now)
         else:
             until = f'until {clock(e["until"], e["until"] - now > 12 * 3600)}' if e["until"] else ""
-        note = f'<p class="task-text">{esc(e["note"])}</p>' if e["note"] else ""
         owner = f'<span class="dot" style="--c:var(--u{slot[e["user"]]})"></span><b>{esc(e["user"])}</b> '
         tasks.append(f'<div class="task {treatment}"><div class="task-meta">{owner}{"".join(tags)}'
-                     f'<span class="until">{until}</span></div>{note}</div>')
+                     f'<span class="until">{until}</span></div></div>')
     for user, count in Counter(e["user"] for e in mine if e["state"] == "needs-reconcile").items():
         tasks.append(f'<div class="task"><div class="task-meta">'
                      f'<span class="dot" style="--c:var(--u{slot[user]})"></span><b>{esc(user)}</b> '
                      f'<span class="tag warn">Held for reconciliation</span>'
                      f'<span>{count} {"entry" if count == 1 else "entries"}</span></div></div>')
+    if g.get("expected_release"):
+        tasks.append(f'<p class="hint">Expected release {esc(relative_clock(g["expected_release"], now))}</p>')
+    elif g.get("eta_unknown") and g["available"]:
+        tasks.append('<p class="hint">ETA unknown</p>')
+    for kind in ("standing", "pending"):
+        if g.get(kind):
+            a, z, u = g[kind]
+            tasks.append(f'<div class="task"><div class="task-meta"><b>{esc(u)}</b> '
+                         f'<span class="tag {kind}">{kind.title()} booking</span>'
+                         f'<span class="until">{esc(span(a, z, now))}</span></div></div>')
     util = "–" if g["util"] is None else f'{g["util"]}<small>%</small>'
     mem = f'<b>{gib(g["mem_mb"]):.0f}</b> / {gib(total):.0f} GiB' if total else "Memory unavailable"
     status = " has-scheduled" if any(e["protected"] for e in active) else " backfill-only" if active else ""
@@ -240,7 +258,7 @@ def calendar(data, slot, now):
         for g in b["gpus"]:
             if g in rows and b["end"] > t0 and b["start"] < t1:
                 rows[g].append(dict(kind="book", a=b["start"], b=b["end"], user=b["user"], state=b["state"],
-                                    label=b["user"], note=b.get("note", "")))
+                                    label=b["user"]))
     for e in data["entries"]:
         if e["state"] == "needs-reconcile":
             continue
@@ -250,12 +268,12 @@ def calendar(data, slot, now):
         for g in e["gpus"]:
             if g in rows:
                 rows[g].append(dict(kind=kind, a=start, b=end, user=e["user"], label=e["user"],
-                                    note=e["note"], e=e))
+                                    e=e))
     for g in data["gpus"]:
         entries = [e for e in data["entries"] if g["gpu"] in e["gpus"]]
         for u, mb in occupants(g):
-            label = OCCUPANT_WARNINGS.get(occupant_kind(u, entries))
-            if label:
+            label = OCCUPANT_WARNINGS.get(occupant_kind(u, entries, g.get("old_board", ())))
+            if label and label != OCCUPANT_WARNINGS["old"]:
                 rows[g["gpu"]].append(dict(kind="unreg", a=now, b=now + 3 * 3600,
                                            user=u, label=label, mb=mb))
         if g["available"] and gpu_status(g, entries)[0] == "unattributed" and not g["users"]:
@@ -319,8 +337,6 @@ def calendar(data, slot, now):
                 label = it["label"]
                 detail = f'{gib(it["mb"]):.1f} GiB on GPU {gi}, end unknown'
             tip = f'{it["user"]} · {label}\n{detail}'
-            if it.get("note"):
-                tip += "\n" + it["note"]
             block_label = state.title() if it["kind"] == "book" else label
             text = f'<b>{esc(it["user"])}</b> <span class="t">{esc(block_label)}</span>'
             if it["kind"] == "scheduled":
@@ -353,17 +369,78 @@ def booking_table(bookings, slot, now):
     rows = []
     for b in sorted(bookings, key=lambda b: b["start"]):
         name, state = b["user"], b["state"]
-        objections = "<br>".join(f'{esc(o["user"])}: {esc(o["reason"])}' for o in b["objections"])
-        note = "<br>".join(text for text in (esc(b["note"]), objections) if text)
+        objections = ", ".join(esc(o["user"]) for o in b["objections"]) or "–"
         close = clock(b["objection_close"], True) if state == "pending" and b["objection_close"] else "–"
         rows.append(f'<tr><td><span class="dot" style="--c:var(--u{slot[name]})"></span>{esc(name)}</td>'
                     f'<td class="num">{core.gpu_text(b["gpus"])}</td>'
                     f'<td class="num">{esc(span(b["start"], b["end"], now))}</td>'
                     f'<td><span class="state-pill {state}">{state.title()}</span></td>'
-                    f'<td class="num">{close}</td><td>{note}</td></tr>')
+                    f'<td class="num">{close}</td><td>{objections}</td></tr>')
     return ('<div class="table-scroll" tabindex="0" aria-label="Bookings, scrolls sideways">'
             '<table><thead><tr><th>Who</th><th>GPUs</th><th>When (ET)</th><th>State</th><th>Objections close</th>'
-            f'<th>Notes</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+            f'<th>Objectors</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def relative_clock(t, now):
+    return clock(t, datetime.fromtimestamp(t, TZ).date() != datetime.fromtimestamp(now, TZ).date())
+
+
+def forecast(data):
+    if "next_four" not in data:
+        return ""
+    t = data["next_four"]
+    when = "ETA unknown" if t is None else "now" if t <= data["t"] else relative_clock(t, data["t"]) + " ET"
+    return f'<span class="chip">Next 4-GPU window <b>{esc(when)}</b></span>'
+
+
+def weekly(data):
+    m = data.get("metrics")
+    if not m:
+        return ""
+
+    def number(value, suffix=""):
+        return "–" if value is None else f"{value:g}{suffix}"
+
+    def table(labels, rows):
+        headings = "".join(f"<th>{text}</th>" for text in labels)
+        body = "".join("<tr>" + "".join(f"<td>{esc(value)}</td>" for value in row) + "</tr>" for row in rows)
+        return ('<div class="table-scroll"><table><thead><tr>' + headings + "</tr></thead><tbody>"
+                + body + "</tbody></table></div>") if body else '<p class="hint">No observations.</p>'
+
+    def cell(value):
+        text = number(value, "%")
+        color = f"background:color-mix(in srgb, var(--accent) {value:.1f}%, var(--wash))" if value is not None else ""
+        return f'<td style="{color}" aria-label="{text}" title="{text}"></td>'
+
+    heat = "".join(f'<tr><th scope="row">{day}</th>{"".join(cell(v) for v in values)}</tr>'
+                   for day, values in zip(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"), m["heatmap"]))
+    hours = "".join(f'<th scope="col">{i:02}</th>' for i in range(24))
+    periods = "".join(f'<li>{esc(span(a, z, data["t"]))} ET</li>' for a, z in reversed(m["busy_periods"]))
+    busy = f'<ol>{periods}</ol>' if periods else '<p class="hint">No observed periods.</p>'
+    if m["busy_count"] > len(m["busy_periods"]):
+        busy = f'<p class="hint">Latest {len(m["busy_periods"])}</p>' + busy
+    user_rows = [[u, number(r["gpu_h"]), number(r["util_gpu_h"]), number(r["zero_gpu_h"]),
+                  number(r["registered_pct"], "%"), number(r["old_pct"], "%")] for u, r in m["accounts"].items()]
+    booking_rows = [[u, number(r["booked_gpu_h"]), number(r["owner_present_pct"], "%"),
+                     number(r["remaining_gpu_h"])] for u, r in m["bookings"].items()]
+    return f"""
+<section aria-labelledby="h-week"><div class="sec-head"><h2 id="h-week">Past 7 days</h2>
+<p>{number(m["observed_gpu_h"])} GPU-h observed</p></div>
+<div class="summary">
+<span class="chip">Occupied <b>{number(m["occupied_pct"], "%")}</b></span>
+<span class="chip">Util <b>{number(m["util_pct"], "%")}</b></span>
+<span class="chip">Held at 0% <b>{number(m["held_zero_gpu_h"])} GPU-h</b></span></div>
+<div class="week-grid">
+<div><h3>Occupancy by hour (ET)</h3><div class="table-scroll">
+<table class="heatmap" aria-label="Occupancy by weekday and hour"><thead><tr><th>ET</th>{hours}</tr></thead>
+<tbody>{heat}</tbody></table></div><p class="hint">0% light · 100% dark · blank if unobserved</p></div>
+<div><h3>All-{len(data["gpus"])}-busy periods</h3>
+<p class="hint">{m["busy_count"]} periods · {number(m["busy_hours"])} h</p>{busy}</div></div>
+<h3>Per account</h3>
+{table(("Account", "GPU-h", "Util-weighted GPU-h", "Held at 0% GPU-h", "Registered share", "On old board"), user_rows)}
+<h3>Booking usage</h3>
+{table(("Account", "Booked GPU-h", "Owner present", f'{number(m["budget_gpu_h"])} GPU-h budget remaining'), booking_rows)}
+</section>"""
 
 
 def render(data, snapshot=False):
@@ -378,6 +455,7 @@ def render(data, snapshot=False):
     span_s = history_span(usage, now)
     tiles = "".join(tile(g, entries, slot, usage, now, span_s) for g in gpus)
     nfree = sum(gpu_status(g, [e for e in entries if g["gpu"] in e["gpus"]])[0] == "free" for g in gpus)
+    nfree = data.get("free_now", nfree)
     upcoming = sum(b["start"] > now for b in bookings)
     notes = "".join(f'<p class="warn">{esc(message)}</p>' for message in data["notices"])
     mode = "Snapshot" if snapshot else "Live"
@@ -396,14 +474,15 @@ def render(data, snapshot=False):
 <body><main class="wrap">
 <header class="top">
   <p class="eyebrow"><span>GPU board · {mode}</span><time class="stamp" id="stamp" datetime="{stamp.isoformat()}" data-ts="{now}">Updated {stamp.strftime("%a %b %-d, %H:%M")} ET</time></p>
-  <h1>{esc(data["host"])} <span>{len(gpus)} × {esc(data["model"])}</span></h1>
+  <h1>{esc(data["model"])} ×{len(gpus)} <span>{esc(data["host"])}</span></h1>
   <div class="summary"><span class="chip free"><b>{nfree}</b> of {len(gpus)} free</span>
-    <span class="chip"><b>{upcoming}</b> booking{"s" if upcoming != 1 else ""} ahead</span>{warnings(gpus, entries)}</div>
+    {forecast(data) or f'<span class="chip"><b>{upcoming}</b> bookings ahead</span>'}{warnings(gpus, entries)}</div>
   <div class="notes" role="status">{notes}</div>
 </header>
 <section aria-labelledby="h-now"><div class="sec-head"><h2 id="h-now">Now</h2>
   <p>Memory by user · GPU utilization over the last {span_s / 3600:.0f} h</p></div>
 <div class="tiles">{tiles}</div></section>
+{weekly(data)}
 <section aria-labelledby="h-cal"><div class="sec-head"><h2 id="h-cal">Calendar</h2>
   <p>Previous 3 h and next 72 h · Eastern time</p></div>
 <div class="cal-card">
@@ -430,6 +509,17 @@ OBJECTION_WINDOW = (f"Objection window: {core.DEFAULT_LIMITS['default_objection_
 
 
 CSS = r"""
+.hint, .state-pill.old, .state-pill.released { color: var(--muted); font-size: 0.82rem; }
+.hint { margin: .25rem 0; }
+.state-pill.reserved, .tag.standing { background: var(--scheduled-bg); color: var(--scheduled); }
+.tag.pending { background: var(--warn-bg); color: var(--warn); }
+.week-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(12rem, 1fr); gap: 1.25rem; }
+.heatmap { min-width: 32rem; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.heatmap th, .heatmap td { padding: .3rem .1rem; border: 1px solid var(--line); text-align: center; font-size: .68rem; }
+.heatmap th:first-child { width: 2.5rem; }
+.week-grid ol { max-height: 10rem; overflow: auto; padding-left: 1.5rem; }
+@media (max-width: 760px) { .week-grid { grid-template-columns: minmax(0, 1fr); } }
+
 /* Layout: a white research-notebook page. A date-style eyebrow and a large title, sections opened by a heading on a
    hairline, the 8 GPUs as one ruled 4 x 2 panel (like the baseboard), then a GPU x time calendar and a bookings table. Colour is spent on users and on state only. */
 :root {
@@ -598,7 +688,7 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 }
 .blk.backfill .t { color: var(--backfill); }
 .blk.book.pending { box-shadow: none; border: 1px dashed var(--c); }
-.blk.book.objected, .blk.book.lapsed, .blk.book.invalid, .blk.book.over-budget {
+.blk.book.objected, .blk.book.lapsed, .blk.book.released, .blk.book.invalid, .blk.book.over-budget {
   background: var(--wash); color: var(--ink-2);
 }
 .state-pill.standing { color: var(--free); }
@@ -628,6 +718,7 @@ td { overflow-wrap: anywhere; }
 .who.backfill .mem { color: var(--muted); }
 .who.off .name, .who.unknown .name { color: var(--crit); font-weight: 700; }
 .who .flag { background: var(--crit); color: var(--on-crit); border-color: var(--crit); }
+.who.old .flag { background: var(--wash-2); color: var(--muted); border-color: var(--line); }
 .task.scheduled .task-meta { font-size: 14px; }
 .task.scheduled .task-meta b { font-weight: 700; }
 .task.scheduled .dot { width: 10px; height: 10px; }
@@ -658,11 +749,11 @@ JS = r"""
 function stampAgo() {
   var el = document.getElementById("stamp");
   if (!el) return;
-  if (!el.dataset.base) el.dataset.base = el.textContent;
-  var mins = Math.round((Date.now() / 1000 - Number(el.dataset.ts)) / 60), t = el.dataset.base;
-  if (mins >= 1) t += " · " + (mins < 90 ? mins + " min ago" : Math.round(mins / 60) + " h ago");
-  el.classList.toggle("stale", mins > 15);
-  el.textContent = t + (mins > 15 ? " (stale)" : "");
+  var seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(el.dataset.ts)));
+  var elapsed = seconds < 60 ? seconds + "s" : seconds < 3600 ? Math.floor(seconds / 60) + "m" :
+    Math.floor(seconds / 3600) + "h";
+  el.classList.toggle("stale", seconds >= 120);
+  el.textContent = "Updated " + elapsed + " ago" + (seconds >= 120 ? " (stale)" : "");
 }
 (function () {
   var sc = document.querySelector(".cal-scroll"), nl = document.querySelector(".now-line");
@@ -671,6 +762,6 @@ function stampAgo() {
     if (x > sc.clientWidth * 0.6) sc.scrollLeft = x - Math.min(160, sc.clientWidth * 0.3);
   }
   stampAgo();
-  setInterval(stampAgo, 30000);
+  setInterval(stampAgo, 1000);
 })();
 """

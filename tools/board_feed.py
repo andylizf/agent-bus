@@ -23,6 +23,7 @@ lib = (Path.home() / '.local/bin/bus').resolve().parents[1] / 'lib'
 sys.path.insert(0, str(lib))
 from agentbus import core, page
 
+# Include shared weekly metrics without collecting the private page's per-run sparklines.
 data = page.collect(core.load_conf(), history=False)
 boards = ('/scratch/gpfs/TRIDAO/agent-bus-v2', '/scratch/agent-bus-v2')
 if data['board'] not in boards or [g['gpu'] for g in data['gpus']] != list(range(8)):
