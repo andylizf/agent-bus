@@ -63,18 +63,6 @@ class BoardUnavailableDuringHandoff(BusTest):
         self.wait_state(d["id"], "running", 20)
 
 
-class ArrivalCoverage(unittest.TestCase):
-    def test_a_live_run_on_gpu4_does_not_satisfy_its_booking_moved_to_gpu5(self):
-        b = booking("alice-1-a", "alice", [5], T0 + H, T0 + 5 * H)
-        live = [dict(id="alice-x", user="alice", booking="alice-1-a", state="running", occupancy="live",
-                     started=T0 + H + 60, booking_revision=b["_sha"], gpus=[4])]
-        s = states(FakeBoard([b], [], {1: receipt(1, b)}), T0 + 3 * H, entries=live)
-        self.assertEqual(s["alice-1-a"]["state"], "lapsed")
-        live[0]["gpus"] = [5]
-        s = states(FakeBoard([b], [], {1: receipt(1, b)}), T0 + 3 * H, entries=live)
-        self.assertEqual(s["alice-1-a"]["state"], "standing")
-
-
 @need_systemd
 class ArrivalNotRecordedOffItsGpus(BusTest):
     def test_a_run_whose_booking_moved_to_other_gpus_records_no_arrival(self):

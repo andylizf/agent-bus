@@ -108,27 +108,6 @@ class ConsequentialReads(BusTest):
         self.assertLess(time.time_ns() - old_ns, 30 * 10 ** 9)
 
 
-class RevisionBound(unittest.TestCase):
-    def test_a_remembered_lapse_of_an_old_revision_does_not_lapse_the_rescheduled_one(self):
-        old = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        new = booking("alice-1-a", "alice", [0], T0 + 25 * H, T0 + 28 * H, previous=old["_data"])
-        rs = {1: receipt(1, old), 2: receipt(2, new, created=T0 + 6 * H)}
-        live = [dict(id="alice-x", user="alice", booking="alice-1-a", state="running", occupancy="live",
-                     started=T0 + 25 * H + 60, booking_revision=new["_sha"])]
-        s = states(FakeBoard([new], [], rs), T0 + 26 * H, entries=live,
-                   sticky_lapsed={f"alice-1-a@{old['_sha']}"})
-        self.assertEqual(s["alice-1-a"]["state"], "standing")
-
-    def test_a_live_run_of_the_old_revision_does_not_satisfy_the_rescheduled_one(self):
-        old = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        new = booking("alice-1-a", "alice", [0], T0 + 25 * H, T0 + 28 * H, previous=old["_data"])
-        rs = {1: receipt(1, old), 2: receipt(2, new, created=T0 + 6 * H)}
-        live = [dict(id="alice-x", user="alice", booking="alice-1-a", state="running", occupancy="live",
-                     started=T0 + H + 60, booking_revision=old["_sha"])]       # started for yesterday's window
-        s = states(FakeBoard([new], [], rs), T0 + 26 * H, entries=live)
-        self.assertEqual(s["alice-1-a"]["state"], "lapsed")
-
-
 @need_systemd
 class PartialHold(BusTest):
     def test_one_ambiguous_pid_holds_only_its_gpu(self):

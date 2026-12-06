@@ -417,18 +417,20 @@ class BoardMove(BusTest):
             f.write("budget_gpu_h=2\nlapse_s=1\n")
         with core.Board.from_conf() as old, patch.object(time, "time", return_value=t - 7200):
             bookings.publish_booking(old, [0], start, end, objection_s=1)
-        self.bus("adopt", "--all", check=True)
+        with self.installed_code(), core.Board.from_conf() as old:
+            row, = bookings.evaluate(old, t, record=False)
+            self.assertTrue(bookings.release_idle(old, row, t))
         self.assertEqual(self.bus_json("cal", "--all", "--json")["bookings"][0]["state"], "lapsed")
         with patch.object(core, "now", return_value=moved_at):
             move.command(str(self.root), str(self.target))
         with self.installed_code(), core.Board.from_conf() as new:
             span = new.limits["budget_span_s"]
-            after_day_seven = moved_at + span + 5
+            after_day_seven = t + span - 3600 + 5
             with patch.object(time, "time", return_value=after_day_seven):
                 self.assertTrue(bookings.previous_usage(new, after_day_seven, core.USER))
                 with self.assertRaisesRegex(core.Refused, "over your budget"):
                     bookings.publish_booking(new, [0, 1, 2, 3], after_day_seven, after_day_seven + 1800, objection_s=1)
-            expiry = end + span
+            expiry = t + span
             with patch.object(time, "time", return_value=expiry):
                 self.assertFalse(bookings.previous_usage(new, expiry, core.USER))
                 bookings.publish_booking(new, [0, 1, 2, 3], expiry, expiry + 1800, objection_s=1)

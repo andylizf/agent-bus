@@ -2,9 +2,10 @@
 
 A booking revision is published when a receipt naming its sha256 is claimed in seq/<k>/<n> by link (the filesystem's
 EEXIST race assigns the slot, so no writer picks its place). States, computed in this order (design 4.2):
-unpublished, invalid / over-budget, conflicting, objected, pending, standing (and lapsed per the no-show rule).
+unpublished, invalid / over-budget, conflicting, objected, pending, standing (and lapsed by an owner-authored narrowing revision).
 """
 import fcntl, hashlib, json, os, secrets, time
+from functools import wraps
 
 from . import core
 from .core import Refused, dumps, now
@@ -132,7 +133,7 @@ def cutover_budget(board, rows, t):
     return dict(usage=usage)
 
 
-def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=None, record=True, cache=None):
+def evaluate(board, t=None, seen=None, entries=None, receipts=None, record=True, cache=None):
     """Every booking file on the board with its state. Returns a list of dicts: the booking's fields plus slot,
     order, revision, receipt_time, objection_close, state, why, objections."""
     t = now() if t is None else t
@@ -144,11 +145,11 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
     by_rev = {}
     for slot in sorted(recs):
         r = recs[slot]
-        by_rev.setdefault((r["kind"], r["id"], r["revision"]), []).append(slot)
+        by_rev.setdefault((r["kind"], r["id"], r["revision"], r["user"]), []).append(slot)
 
-    def receipt_of(kind, rid, rev):
+    def receipt_of(kind, rid, rev, user):
         """Lowest slot for this revision whose receipt is not replaced, and whether a replaced one was met."""
-        for slot in by_rev.get((kind, rid, rev), []):
+        for slot in by_rev.get((kind, rid, rev, user), []):
             if not times[slot][1]:
                 return slot, False
             return slot, True
@@ -156,7 +157,7 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
 
     objs = {}
     for o in board.objections():
-        slot, repl = receipt_of("objection", o["id"], o["_sha"])
+        slot, repl = receipt_of("objection", o["id"], o["_sha"], o["user"])
         if slot is None or repl:
             continue
         objs.setdefault((o["booking"], o["booking_revision"]), []).append(dict(o, _slot=slot))
@@ -175,7 +176,7 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
 
     def base(b, rev, depth=0):
         """Receipt facts of one revision: slot, receipt time, close, order slot, objections, inherited."""
-        slot, repl = receipt_of("booking", b["id"], rev)
+        slot, repl = receipt_of("booking", b["id"], rev, b["user"])
         if slot is None:
             return None
         rt = times[slot][0]
@@ -216,6 +217,10 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
             info = base(b, rev)
             row = dict(core.clean(b), revision=rev)
             row.pop("previous", None)
+            released_from = row.get("released_from")
+            if (type(released_from) is not int or not row["start"] < row["end"] < released_from
+                    or released_from - row["start"] > lim["max_len_s"]):
+                row.pop("released_from", None)
             if info is None:
                 row.update(state="unpublished", why="no receipt names this revision", slot=None, order=None)
                 rows.append(row)
@@ -272,6 +277,10 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
                 and o.get("state") in ("standing", "pending", "lapsed")]
         mine += previous_usage(board, t, r["user"])
         for pb, pi in links:
+            # A terminal narrowing only needs the prefix it still charges. The released tail may
+            # already have been rebooked by this owner or by somebody else.
+            if r.get("released_from") and r["end"] < pb["end"]:
+                pb = dict(pb, end=r["end"])
             if invalid_why(pb, pi["receipt_time"]) or over_budget(mine, pb, lim):
                 return False
             for o in rows:
@@ -287,27 +296,11 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
         if not bad:
             break
         revoked.update(bad)
-    arrived = {}
-    for x in (board.arrivals() if hasattr(board, "arrivals") else []):
-        arrived.setdefault(x["id"], []).append(x)
     for r in rows:
         r.setdefault("objections", [])
-        if r.get("state") == "standing":
-            lapse_at = max(r["start"], r["objection_close"]) + lim["lapse_s"]
-            revs = [r["revision"]] + (r.get("lineage") or [])
-            if any(f"{r['id']}@{v}" in sticky_lapsed for v in revs):     # remembered for this revision only
-                r.update(state="lapsed", why="no run of its owner on it within the no-show limit")
-            elif t >= lapse_at and entries is not None and not any(
-                    e.get("booking") == r["id"] and e["user"] == r["user"] and e["state"] in ("running", "waiting-handoff")
-                    and e.get("booking_revision") in revs and set(e.get("gpus") or []) <= set(r["gpus"])
-                    and e.get("occupancy") == "live" and e["started"] <= lapse_at for e in entries) and not any(
-                    x["user"] == r["user"] and x["revision"] in [r["revision"]] + (r.get("lineage") or [])
-                    and max(r["start"], r["objection_close"]) - lim["lapse_s"] <= x["arrived"] <= lapse_at
-                    for x in arrived.get(r["id"], [])):
-                r.update(state="lapsed", why=f"no run of its owner on it by {time.strftime('%H:%M', time.localtime(lapse_at))}")
-            r["lapse_at"] = lapse_at
-        r["active"] = r.get("state") == "standing" and max(r["start"], r["objection_close"]) <= t < r["end"]
-    for r in rows:
+        if r["state"] in ("standing", "pending") and "released_from" in r and t >= r["end"]:
+            r.update(state="lapsed", why="Released after the owner was idle")
+        r["active"] = r["state"] == "standing" and max(r["start"], r["objection_close"]) <= t < r["end"]
         r.pop("_pred", None)
         r.pop("_pred_info", None)
     return sorted(rows, key=lambda r: (r.get("order") or 1 << 60, r["id"]))
@@ -357,6 +350,17 @@ def parse_duration(text):
         raise Refused(f"cannot read duration {text!r}: like 30m, 600s or 1h") from None
 
 
+def booking_write(fn):
+    """Serialize this account's booking revisions with its local sampler."""
+    @wraps(fn)
+    def locked(board, *args, **kwargs):
+        with open(os.path.join(core.private_dir(), "bookings.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return fn(board, *args, **kwargs)
+    return locked
+
+
+@booking_write
 def publish_booking(board, gpus, start, end, objection_s=None, kind="other", note="", source="cli", ref=None,
                     slug=None, revise=None):
     """Publish a booking (or a revision of one's own booking) and claim its receipt. Refuses what the limits make
@@ -387,6 +391,8 @@ def publish_booking(board, gpus, start, end, objection_s=None, kind="other", not
         if r is None or r[1].st_uid != core.UID:
             raise Refused(f"no booking {revise} of yours")
         prev = json.loads(r[0])
+        if prev.get("released_from"):
+            raise Refused("a released booking cannot be revised; publish a new booking")
         previous, bid, created = r[0].decode(), revise, prev.get("created", t)
         # a chain longer than CHAIN_MAX is cut: the oldest revisions drop out of it
         depth, p = 0, prev
@@ -489,9 +495,74 @@ def withdraw_objection(board, oid):
     board.log("withdraw", objection=oid)
 
 
+@booking_write
 def unbook(board, bid):
     board.writable()
     core.component(bid, "booking id")
     if not core.unlink_own(board.wdir("bookings"), f"{bid}.json"):
         raise Refused(f"no booking {bid} of yours")
     board.log("unbook", booking=bid)
+
+
+@booking_write
+def release_idle(board, row, at):
+    """Publish an owner-authored terminal narrowing that even older readers charge only through at."""
+    from . import move, runner
+
+    fd = board.wdir("bookings")
+    name = core.component(row["id"], "booking id") + ".json"
+    original = core.read_file(fd, name)
+    if (row["user"] != core.USER or original is None or original[1].st_uid != core.UID
+            or hashlib.sha256(original[0]).hexdigest() != row["revision"] or not row["start"] < at < row["end"]):
+        return False
+    old = original[0].decode()
+    previous = json.loads(old)
+    data = dumps(dict(previous, previous=old, end=at, released_from=row["end"]))
+    rev = hashlib.sha256(data).hexdigest()
+    # The old revision stays readable if claiming the new receipt fails.
+    slot = claim_receipt(board, "booking", row["id"], rev)
+    current = core.read_file(fd, name)
+    if current is None or current[0] != original[0] or current[1].st_uid != core.UID:
+        return False
+    core.replace(fd, name, data)
+    board.log("book", booking=row["id"], slot=slot, gpus=core.gpu_text(row["gpus"]),
+              start=row["start"], end=at, revision=rev[:12], released_from=row["end"])
+    move.announce(board, runner.build_version())
+    return True
+
+
+def track_idle(board, sample, state, t, max_gap):
+    """Advance the owner's idle clocks from a single sampler pass."""
+    gpus = {g["index"]: g for g in sample["gpus"]}
+    boot, clock = sample["boot_id"], sample["ended_mono"]
+    continuous = (state.get("boot") == boot and
+                  0 < clock - state["clock"] <= max_gap and 0 <= t - state["t"] <= max_gap)
+    old = state.get("clocks", {}) if continuous else {}
+    entries = entries_with_occupancy(board)
+    own_entries = {g for e in entries if e["user"] == core.USER and e["occupancy"] == "live" for g in e["gpus"]}
+    seen = (core.read_private(seen_file(board)) or {}).get("slots", {})
+    rows = evaluate(board, t, seen=seen, entries=entries, record=False)
+    if board.warnings:
+        return dict(boot=boot, clock=clock, t=t, clocks={})
+    clocks = {}
+    for row in rows:
+        if row["user"] != core.USER or row["state"] not in ("standing", "pending") or not row["start"] - max_gap <= t < row["end"]:
+            continue
+        targets = [gpus.get(i) for i in row["gpus"]]
+        procs = [p for gpu in targets if gpu for p in gpu["procs"] if not p.get("exited")]
+        present = bool(own_entries.intersection(row["gpus"])) or any(p.get("uid") == core.UID for p in procs)
+        rev = row["revision"]
+        if present:
+            # Old clients accept the owner's arrival as evidence of presence during their no-show interval.
+            if row["start"] <= t <= max(row["start"], row["objection_close"]) + board.limits["lapse_s"]:
+                record_arrival(board, row["id"], rev, row["id"], "0" * 32, t)
+            continue
+        if (any(not g or g["state"] != "ok" or g["other"] for g in targets)
+                or any(p.get("uid") is None for p in procs)):
+            continue
+        since = old.get(rev, max(row["start"], t))
+        at = max(row["objection_close"], since + board.limits["lapse_s"])
+        if row["state"] == "standing" and t >= at and release_idle(board, row, at):
+            continue
+        clocks[rev] = since
+    return dict(boot=boot, clock=clock, t=t, clocks=clocks)

@@ -155,32 +155,6 @@ class States(unittest.TestCase):
         self.assertEqual(s["alice-0-a"]["state"], "objected")
         self.assertEqual(s["alice-4-a"]["state"], "standing")
 
-    def test_lapsed_without_run_31_min_after_start(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        self.assertEqual(self.one(b, T0 + H + 31 * 60, entries=[])["state"], "lapsed")
-
-    def test_not_lapsed_with_run_started_in_time(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        r = self.one(b, T0 + H + 31 * 60, entries=[entry("alice-1-a", "alice", T0 + H + 60, revision=b["_sha"])])
-        self.assertEqual(r["state"], "standing")
-
-    def test_waiting_handoff_counts_for_no_show(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        r = self.one(b, T0 + H + 40 * 60, entries=[entry("alice-1-a", "alice", T0 + H + 60, "waiting-handoff",
-                                                          revision=b["_sha"])])
-        self.assertEqual(r["state"], "standing")
-
-    def test_stale_heartbeat_run_does_not_count(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        r = self.one(b, T0 + H + 40 * 60, entries=[entry("alice-1-a", "alice", T0 + H, occupancy="unknown")])
-        self.assertEqual(r["state"], "lapsed")
-
-    def test_sticky_lapsed(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        r = self.one(b, T0 + H + 40 * 60, entries=[entry("alice-1-a", "alice", T0 + H + 35 * 60, revision=b["_sha"])],
-                     sticky_lapsed={f"alice-1-a@{b['_sha']}"})
-        self.assertEqual(r["state"], "lapsed")
-
     def chain(self, new_gpus, new_start, new_end):
         b1 = booking("alice-1-a", "alice", [0, 1], T0 + H, T0 + 6 * H)
         b2 = booking("alice-1-a", "alice", new_gpus, new_start, new_end, previous=b1["_data"])
@@ -251,11 +225,6 @@ class States(unittest.TestCase):
         rows = list(states(FakeBoard([a], [], {1: receipt(1, a)}), T0 + 60).values())
         self.assertEqual(bk.standing_active_on(rows, [0], T0 + 60), [])
 
-    def test_lapsed_booking_does_not_evict(self):
-        a = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        rows = list(states(FakeBoard([a], [], {1: receipt(1, a)}), T0 + 3 * H, entries=[]).values())
-        self.assertEqual(rows[0]["state"], "lapsed")
-        self.assertEqual(bk.standing_active_on(rows, [0], T0 + 3 * H), [])
 
 
 class Parsing(unittest.TestCase):

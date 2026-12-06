@@ -1729,10 +1729,6 @@ class Supervisor:
                     msgs = []
                     s["inbox_unavailable"] = True
                 rows = self.board_rows(board, t, entries, msgs)
-                for r in rows:
-                    key = f"{r['id']}@{r.get('revision')}"
-                    if r.get("state") == "lapsed" and key not in s.setdefault("lapsed", []):
-                        s["lapsed"].append(key)
                 if time.monotonic() - t0 > core.PASS_BUDGET_S():
                     raise TimeoutError("board work over its deadline")
             prot, own = self.protected(rows, t)
@@ -1744,7 +1740,7 @@ class Supervisor:
                     and own.get("state") == "standing" and not s.get("arrival_recorded")
                     and set(s["gpus"]) <= set(own["gpus"]) and s.get("booking_revision") == own["revision"]
                     and s["state"] in ("running", "waiting-handoff")
-                    and max(own["start"], own["objection_close"]) <= t <= own.get("lapse_at", t)):
+                    and max(own["start"], own["objection_close"]) <= t <= max(own["start"], own["objection_close"]) + board.limits["lapse_s"]):
                 try:
                     s["arrival_recorded"] = bk.record_arrival(board, own["id"], own["revision"], self.rid, s["run"], t)
                     s["arrival_revision"] = own["revision"]
@@ -1838,7 +1834,7 @@ class Supervisor:
     def board_rows(self, board, t, entries, msgs):
         """Booking states for this pass, from every receipt read and hashed now. Each pass decides whether the run
         continues (a backfill run yields to a standing booking it must see), so no pass trusts a cache."""
-        return bk.evaluate(board, t, entries=entries, sticky_lapsed=set(self.s.get("lapsed", [])), cache=None)
+        return bk.evaluate(board, t, entries=entries, cache=None)
 
     def sample(self):
         """Every SAMPLE_EVERY passes: the GPUs' utilization, kept privately; under 5% for 30 min marks idle backfill."""
@@ -2173,7 +2169,7 @@ def launch_run(a, launch):
                  gpus=gpus, started=t, until=until, kind=a.kind,
                  exclusive=bool(a.exclusive), note=a.note or "", stop_cost_min=a.stop_cost_min, cwd=cwd, log=log,
                  mem_max=a.mem_max, on_message=os.path.abspath(a.on_message) if a.on_message else None,
-                 checkpoint_dir=a.checkpoint_dir, requests={}, release=None, lapsed=[],
+                 checkpoint_dir=a.checkpoint_dir, requests={}, release=None,
                  session=os.environ.get("CLAUDE_CODE_SESSION_ID"), supervisor=None, notices=[])
         core.write_private(state_path(rid), s)
         if os.path.exists(log) is False:

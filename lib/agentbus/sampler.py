@@ -205,7 +205,7 @@ def _lock():
 
 
 def run(lock_fd=None):
-    from . import sampler_rollout
+    from . import bookings, sampler_rollout
 
     if sampler_rollout.resume() and lock_fd is None:
         return
@@ -223,6 +223,8 @@ def run(lock_fd=None):
         previous = read(float("inf"))
         seq = previous["seq"] if previous else 0
         delay = period
+        idle_path = snapshot_dir() / "booking-idle.json"
+        idle = core.read_private(idle_path) or {}
         while True:
             started = mono()
             try:
@@ -238,6 +240,19 @@ def run(lock_fd=None):
                                   start_ticks=core.proc_ticks(os.getpid()), gpus=[], failed=True)
                 core.write_private(str(snapshot_dir(create=True) / "gpus.json"), sample)
                 seq += 1
+                conf = core.load_conf()
+                if conf.get("path"):
+                    try:
+                        with core.Board.from_conf(conf) as board:
+                            if board.ok and not board.pending and board.host == core.HOST:
+                                pin = [board.ino, board.fsid]
+                                idle = bookings.track_idle(board, sample, idle if idle.get("pin") == pin else {},
+                                                           core.now(), min(30, max(2, 3 * period)))
+                                idle["pin"] = pin
+                                core.write_private(idle_path, idle)
+                    except (OSError, core.Refused) as e:
+                        idle = {}
+                        print(f"bus sampler: idle bookings: {e}", file=sys.stderr, flush=True)
                 signal.alarm(WATCHDOG_S)
                 if notify:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sock:

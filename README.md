@@ -69,8 +69,10 @@ Limits, enforced by the tool when you publish and by every reader that acts on a
 - a booking starts at most 7 days ahead and covers at most 24 hours, with an objection window of at least 10 minutes;
 - budget: at most 96 GPU-hours of your pending, standing or lapsed bookings in any 7-day span; bookings past it are
   `over-budget`;
-- no-show: a standing booking with no run of its owner on it within 30 minutes of its start, or of its objection
-  window closing if that is later, is `lapsed` for the rest of its window and protects and evicts nothing.
+- Idle release: the owner's sampler releases the rest of a standing booking after 30 minutes without an owner
+  process or live owner entry on any of its GPUs. Monitoring starts at the window start and a coverage gap
+  restarts the clock. The booking is `lapsed` and the budget is charged from the start through the release time.
+  The sampler publishes a narrowing revision with that end time so v2.0.10–v2.0.15 also see the reduced charge.
 
 A booking's state is one of `unpublished`, meaning it has no receipt, `invalid`, `over-budget`, `conflicting`,
 `objected`, `pending`, meaning its objection window is open, `standing` and `lapsed`. Rewriting a booking with `bus book --revise <id>`
@@ -334,7 +336,7 @@ descriptor. The message stays in the archive. Keep the GPFS archive in place and
 The installed, confirmed build re-pins on its next board access. Entries, bookings, objections, arrivals,
 receipts and messages stay in the archive. The new board stores each charged booking interval and its GPU
 count in owner-authenticated metadata. Each charge remains in the rolling budget until seven days after its
-own end, including bookings that lapsed after a no-show. The new board starts a fresh receipt sequence.
+charged end, including the shortened intervals of released bookings. The new board starts a fresh receipt sequence.
 The new page starts with no Agent Bus entries or bookings and continues to show live GPU telemetry.
 
 Before cutover, the source remains active. After an interruption, rerun the same command with the same paths.

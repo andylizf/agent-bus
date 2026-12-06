@@ -263,29 +263,13 @@ class InheritanceAndArrival(unittest.TestCase):
         s = states(FakeBoard(bs + [p2], [], rs), T0 + 1801)
         self.assertFalse(s["alice-9-z"].get("inherited"))
 
-    def test_on_time_arrival_keeps_a_finished_scheduled_booking_from_lapsing(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        arr = dict(id="alice-1-a", user="alice", entry="alice-1-run", run="a" * 32, arrived=T0 + H + 60, schema=2,
-                   revision=b["_sha"], key=f"alice-1-a@{b['_sha'][:16]}")
-        fb = FakeBoard([b], [], {1: receipt(1, b)}, arrivals=[arr])
-        self.assertEqual(states(fb, T0 + 3 * H, entries=[])["alice-1-a"]["state"], "standing")
-        late = dict(arr, arrived=T0 + H + 40 * 60)
-        fb = FakeBoard([b], [], {1: receipt(1, b)}, arrivals=[late])
-        self.assertEqual(states(fb, T0 + 3 * H, entries=[])["alice-1-a"]["state"], "lapsed")
-
-    def test_arrival_by_another_user_does_not_count(self):
-        b = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        arr = dict(id="alice-1-a", user="bob", entry="bob-1-run", run="a" * 32, arrived=T0 + H + 60, schema=2,
-                   revision=b["_sha"], key=f"alice-1-a@{b['_sha'][:16]}")
-        fb = FakeBoard([b], [], {1: receipt(1, b)}, arrivals=[arr])
-        self.assertEqual(states(fb, T0 + 3 * H, entries=[])["alice-1-a"]["state"], "lapsed")
 
 
 @need_systemd
 class ArrivalOnTheBoard(BusTest):
     board_settings = dict(min_objection_s=1, default_objection_s=2, lapse_s=20)   # room to see it stand on a busy host
 
-    def test_scheduled_run_records_its_arrival_and_the_booking_stays_standing_after_it_ends(self):
+    def test_scheduled_run_records_its_arrival_for_older_clients(self):
         t = int(time.time())
         bid = self.bus_json("book", "--gpus", "3", "--from", str(t), "--to", str(t + 3600), "--objection", "1s",
                             "--json")["id"]
@@ -296,9 +280,7 @@ class ArrivalOnTheBoard(BusTest):
                        what="the arrival record")
         self.assertEqual(os.stat(arr).st_mode & 0o777, 0o644)
         self.bus_json("release", d["id"], "--wait", str(40 * SCALE), "--json")
-        wait_for(lambda: time.time() > t + 22, 60, what="past the no-show limit with no run on the booking")
-        b = next(b for b in self.bus_json("cal", "--json")["bookings"] if b["id"] == bid)
-        self.assertEqual(b["state"], "standing")
+        self.assertIn(core.USER, arr.read_text())
 
 
 if __name__ == "__main__":

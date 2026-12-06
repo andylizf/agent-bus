@@ -239,24 +239,6 @@ class ChainAndArrival(unittest.TestCase):
         self.assertEqual(s["bob-1-b"]["order"], 4)
         self.assertEqual(s["bob-1-b"]["state"], "pending")
 
-    def test_yesterdays_arrival_does_not_satisfy_a_rescheduled_window(self):
-        old = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H)
-        arr = dict(id="alice-1-a", user="alice", entry="alice-1-run", run="a" * 32, arrived=T0 + H + 60, schema=2,
-                   revision=old["_sha"], key=f"alice-1-a@{old['_sha'][:16]}")
-        new = booking("alice-1-a", "alice", [0], T0 + 25 * H, T0 + 28 * H, previous=old["_data"])  # moved to tomorrow
-        rs = {1: receipt(1, old), 2: receipt(2, new, created=T0 + 6 * H)}
-        s = states(FakeBoard([new], [], rs, arrivals=[arr]), T0 + 26 * H, entries=[])
-        self.assertEqual(s["alice-1-a"]["state"], "lapsed")
-
-    def test_arrival_of_the_inherited_revision_counts_for_a_narrowing(self):
-        old = booking("alice-1-a", "alice", [0, 1], T0 + H, T0 + 6 * H)
-        arr = dict(id="alice-1-a", user="alice", entry="alice-1-run", run="a" * 32, arrived=T0 + H + 600, schema=2,
-                   revision=old["_sha"], key=f"alice-1-a@{old['_sha'][:16]}")
-        new = booking("alice-1-a", "alice", [0], T0 + H, T0 + 5 * H, previous=old["_data"])
-        rs = {1: receipt(1, old), 2: receipt(2, new, created=T0 + 2 * H)}
-        s = states(FakeBoard([new], [], rs, arrivals=[arr]), T0 + 4 * H, entries=[])
-        self.assertTrue(s["alice-1-a"]["inherited"])
-        self.assertEqual(s["alice-1-a"]["state"], "standing")
 
 
 if __name__ == "__main__":

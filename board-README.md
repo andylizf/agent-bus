@@ -10,7 +10,8 @@ use the board through it: `bus ls`, `bus cal`, `bus run`, `bus book`.
 - `bookings/`, `objections/` booking notices and objections to them; `seq/<k>/<n>` their receipts, receipt `n` in
   block `k` = `n` / 10000, in publication order
 - `arrivals/<booking-id>.json` the booking owner's record that a run of theirs was on the booking in time (the
-  no-show rule)
+  no-show rule in older clients). Idle releases are owner-authored booking revisions with a shortened end and
+  a `released_from` field containing the original end.
 - `archive/` ended entries; `log/<user>.jsonl` each member's own log
 
 A record counts only when its file owner is the user it names. Shared directories are sticky. A node-wide board
