@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from helpers import BusTest, REPO, need_systemd, wait_for
 from test_bookings import booking, receipt
-from agentbus import bookings, core, runner
+from agentbus import auto_upgrade, bookings, core, runner
 
 
 class IdleRelease(BusTest):
@@ -28,6 +28,17 @@ class IdleRelease(BusTest):
         gpus = list(cards.values())
         return bookings.track_idle(board, dict(gpus=gpus if available else [], boot_id="boot", ended_mono=clock),
                                    prior, t, 30)
+
+    def legacy_evaluators(self):
+        for v in range(10, 16):
+            tag = f"v2.0.{v}"
+            source = subprocess.run(["git", "show", f"{tag}:lib/agentbus/bookings.py"], cwd=REPO,
+                                    capture_output=True, text=True)
+            if source.returncode:
+                self.skipTest("release tags required for legacy compatibility check")
+            legacy = types.ModuleType("agentbus.legacy_bookings")
+            exec(compile(source.stdout, tag, "exec"), legacy.__dict__)
+            yield tag, legacy
 
     def test_threshold_refund(self):
         t = core.now() + 600
@@ -74,17 +85,58 @@ class IdleRelease(BusTest):
                 current = {r["id"]: r for r in bookings.evaluate(board, read_at, record=False)}
                 expected = semantics(bookings, current)
                 self.assertEqual(expected, ("standing", True, "standing", 3, cutoff, 2, False))
-                for v in range(10, 16):
-                    tag = f"v2.0.{v}"
+                for tag, legacy in self.legacy_evaluators():
                     with self.subTest(tag=tag):
-                        source = subprocess.run(["git", "show", f"{tag}:lib/agentbus/bookings.py"], cwd=REPO,
-                                                capture_output=True, text=True)
-                        if source.returncode:
-                            self.skipTest("release tags required for legacy compatibility check")
-                        legacy = types.ModuleType("agentbus.legacy_bookings")
-                        exec(compile(source.stdout, tag, "exec"), legacy.__dict__)
                         old = {r["id"]: r for r in legacy.evaluate(board, read_at, entries=[], record=False)}
                         self.assertEqual(semantics(legacy, old), expected)
+
+    def test_foreign_use_delays_refund_but_all_six_tags_admit_after_no_show(self):
+        t = core.now() + 600
+        with core.Board.from_conf() as board:
+            self.book(board, t)
+            state = self.tick(board, t - 10, 990, {})
+            for offset in range(0, 1200, 10):
+                state = self.tick(board, t + offset, 1000 + offset, state, util=85, mem_used=32768)
+            for offset in range(1200, 1820, 10):
+                state = self.tick(board, t + offset, 1000 + offset, state)
+            rev, = state["clocks"]
+            self.assertEqual(state["clocks"][rev], t + 1200)
+            for read_at, expected in ((t + 1799, ("standing", True)), (t + 1810, ("lapsed", False))):
+                new, = bookings.evaluate(board, read_at, entries=[], record=False)
+                self.assertEqual((new["state"], new["active"]), expected)
+                self.assertEqual(new["end"], t + 86400)
+                for tag, legacy in self.legacy_evaluators():
+                    with self.subTest(tag=tag, read_at=read_at):
+                        old, = legacy.evaluate(board, read_at, entries=[], record=False)
+                        self.assertEqual((old["state"], old["active"]), expected)
+                        self.assertEqual(bookings.standing_active_on([new], [3], read_at),
+                                         [new] if legacy.standing_active_on([old], [3], read_at) else [])
+            self.assertEqual(runner.classify(board, [new], [3], None, t + 1810)[0], "backfill")
+            self.assertIn("runs as backfill", runner.classify(board, [new], [3], new["id"], t + 1810)[2])
+            state = self.tick(board, t + 1820, 2820, state)
+            for offset in range(1830, 3010, 10):
+                state = self.tick(board, t + offset, 1000 + offset, state)
+            released, = bookings.evaluate(board, t + 3000, entries=[], record=False)
+            self.assertEqual((released["state"], released["end"]), ("lapsed", t + 3000))
+
+    def test_launch_lock_contention_keeps_original_refund_cutoff(self):
+        t = core.now() + 600
+        with core.Board.from_conf() as board:
+            self.book(board, t)
+            at = t + 1800
+            row, = bookings.evaluate(board, at, record=False)
+            state = dict(boot="boot", clock=2790, t=at - 10, clocks={row["revision"]: t})
+            with patch.object(auto_upgrade, "lock") as lock:
+                lock.return_value.acquire.return_value = False
+                state = self.tick(board, at, 2800, state)
+            self.assertEqual(state["clocks"], {row["revision"]: t})
+            still_booked, = bookings.evaluate(board, at, entries=[], record=False)
+            self.assertEqual((still_booked["state"], still_booked["end"]), ("lapsed", t + 86400))
+            state = self.tick(board, at + 10, 2810, state)
+            released, = bookings.evaluate(board, at + 10, entries=[], record=False)
+            self.assertFalse(state["clocks"])
+            self.assertEqual((released["state"], released["end"]), ("lapsed", at))
+            self.assertEqual(bookings.gpu_hours_in(released, t, t + 86400), 2)
 
     def test_preserve_charge_when_competing_notice_overlaps_used_prefix(self):
         t = core.now() + 600
@@ -184,17 +236,17 @@ class IdleRelease(BusTest):
 class IdleReleaseSystemd(BusTest):
     board_settings = dict(min_objection_s=1, default_objection_s=1, lapse_s=6, budget_gpu_h=1)
 
+    def read_booking(self, bid):
+        return next(b for b in self.bus_json("cal", "--all", "--json")["bookings"] if b["id"] == bid)
+
     def test_simulated_idle_release_allows_backfill_and_refunds(self):
         t = core.now() + 3
         row = self.bus_json("book", "--gpus", "0", "--from", str(t), "--to", str(t + 3600), "--json")
-        def read_booking():
-            return next(b for b in self.bus_json("cal", "--all", "--json")["bookings"] if b["id"] == row["id"])
-
-        wait_for(lambda: read_booking()["active"], 10, what="standing and active")
+        wait_for(lambda: self.read_booking(row["id"])["active"], 10, what="standing and active")
         attempted = self.bus("run", "--gpus", "0", "--detach", "--", "sleep 300")
         self.assertNotEqual(attempted.returncode, 0)
         self.assertIn("standing booking", attempted.stderr)
-        release = wait_for(lambda: (b if (b := read_booking())["state"] == "lapsed" else None), 20,
+        release = wait_for(lambda: (b if (b := self.read_booking(row["id"])).get("released_from") else None), 20,
                            what="sampler's idle release")
         self.assertEqual(release["end"], t + 6)
         after = self.bus("run", "--gpus", "0", "--scheduled", row["id"], "--detach", "--", "sleep 300")
@@ -205,9 +257,7 @@ class IdleReleaseSystemd(BusTest):
         next_row = self.bus_json("book", "--gpus", "0", "--from", str(t + 100), "--to", str(t + 3600), "--json")
         self.assertEqual(next_row["state"], "pending")
 
-    def test_slow_scheduled_start_holds_booking_across_cutoff(self):
-        t = core.now() + 3
-        row = self.bus_json("book", "--gpus", "0-1", "--from", str(t), "--to", str(t + 1800), "--json")
+    def pause_launch(self, gpu, *booking_args):
         marker, go = self.tmp / "launch-blocked", self.tmp / "resume-launch"
         wrapper = self.tmp / "systemd-run"
         real = shutil.which("systemd-run")
@@ -222,12 +272,19 @@ exec "{real}" "$@"
 """)
         wrapper.chmod(0o700)
         env = dict(self.env, PATH=str(self.tmp) + os.pathsep + self.env["PATH"])
-        p = self.bg("run", "--gpus", "1", "--scheduled", row["id"], "--detach", "--", "sleep 300", env=env)
+        p = self.bg("run", "--gpus", str(gpu), *booking_args, "--detach", "--", "sleep 300", env=env)
+        return p, marker, go
+
+    def test_slow_scheduled_start_keeps_original_booking_charge(self):
+        t = core.now() + 3
+        row = self.bus_json("book", "--gpus", "0-1", "--from", str(t), "--to", str(t + 1800), "--json")
+        p, marker, go = self.pause_launch(1, "--scheduled", row["id"])
         try:
             wait_for(marker.exists, 10, what="scheduled launcher waiting before systemd")
             wait_for(lambda: core.now() > t + 7, 15, what="past the idle cutoff")
-            before = self.bus_json("cal", "--all", "--json")["bookings"][0]
-            self.assertEqual(before["state"], "standing")
+            before = self.read_booking(row["id"])
+            self.assertEqual((before["state"], before["end"]), ("lapsed", t + 1800))
+            self.assertIsNone(before.get("released_from"))
             self.assertFalse(list((self.root / "agents").glob("*.json")))
         finally:
             go.touch()
@@ -236,4 +293,21 @@ exec "{real}" "$@"
         rid = json.loads(out)["id"]
         self.wait_state(rid, "running", 15)
         wait_for(self.entry_file(rid).exists, 10, what="live owner entry")
-        self.assertEqual(self.bus_json("cal", "--all", "--json")["bookings"][0]["state"], "standing")
+        self.assertEqual(self.read_booking(row["id"])["end"], t + 1800)
+
+    def test_unrelated_launch_at_cutoff_keeps_original_refund(self):
+        t = core.now() + 3
+        row = self.bus_json("book", "--gpus", "0", "--from", str(t), "--to", str(t + 3600), "--json")
+        p, marker, go = self.pause_launch(1)
+        try:
+            wait_for(marker.exists, 10, what="unrelated launch holding admission lock")
+            wait_for(lambda: core.now() > t + 7, 15, what="past the idle cutoff")
+            self.assertEqual(self.read_booking(row["id"])["end"], t + 3600)
+        finally:
+            go.touch()
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0, err)
+        wait_for(self.entry_file(json.loads(out)["id"]).exists, 10, what="unrelated owner entry")
+        released = wait_for(lambda: (b if (b := self.read_booking(row["id"])).get("released_from") else None), 15,
+                            what="refund after admission lock is free")
+        self.assertEqual(released["end"], t + 6)

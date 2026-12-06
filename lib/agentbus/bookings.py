@@ -134,7 +134,7 @@ def cutover_budget(board, rows, t):
     return dict(usage=usage)
 
 
-def evaluate(board, t=None, seen=None, entries=None, receipts=None, record=True, cache=None):
+def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=None, record=True, cache=None):
     """Every booking file on the board with its state. Returns a list of dicts: the booking's fields plus slot,
     order, revision, receipt_time, objection_close, state, why, objections."""
     t = now() if t is None else t
@@ -294,11 +294,29 @@ def evaluate(board, t=None, seen=None, entries=None, receipts=None, record=True,
         if not bad:
             break
         revoked.update(bad)
+    arrived = {}
+    for x in (board.arrivals() if hasattr(board, "arrivals") else []):
+        arrived.setdefault(x["id"], []).append(x)
     for r in rows:
         r.setdefault("objections", [])
         if r["state"] in ("standing", "pending") and "released_from" in r and t >= r["end"]:
             r.update(state="lapsed", why="Released after the owner was idle")
-        r["active"] = r["state"] == "standing" and max(r["start"], r["objection_close"]) <= t < r["end"]
+        elif r["state"] == "standing":
+            lapse_at = max(r["start"], r["objection_close"]) + lim["lapse_s"]
+            revs = [r["revision"]] + (r.get("lineage") or [])
+            if any(f"{r['id']}@{v}" in sticky_lapsed for v in revs):     # remembered for this revision only
+                r.update(state="lapsed", why="no run of its owner on it within the no-show limit")
+            elif t >= lapse_at and entries is not None and not any(
+                    e.get("booking") == r["id"] and e["user"] == r["user"] and e["state"] in ("running", "waiting-handoff")
+                    and e.get("booking_revision") in revs and set(e.get("gpus") or []) <= set(r["gpus"])
+                    and e.get("occupancy") == "live" and e["started"] <= lapse_at for e in entries) and not any(
+                    x["user"] == r["user"] and x["revision"] in [r["revision"]] + (r.get("lineage") or [])
+                    and max(r["start"], r["objection_close"]) - lim["lapse_s"] <= x["arrived"] <= lapse_at
+                    for x in arrived.get(r["id"], [])):
+                r.update(state="lapsed", why=f"no run of its owner on it by {time.strftime('%H:%M', time.localtime(lapse_at))}")
+            r["lapse_at"] = lapse_at
+        r["active"] = r.get("state") == "standing" and max(r["start"], r["objection_close"]) <= t < r["end"]
+    for r in rows:
         r.pop("_pred", None)
         r.pop("_pred_info", None)
     return sorted(rows, key=lambda r: (r.get("order") or 1 << 60, r["id"]))
@@ -530,14 +548,14 @@ def idle_cards(indices, gpus, entries):
 
 @booking_write
 def release_idle(board, row, at, gpus, t):
-    """Replace the reservation with an ended charge whose receipt has ordinary priority."""
+    """Replace the reservation with an ended charge. Return None to retry after launch contention."""
     from . import auto_upgrade, move, runner
 
     # Even older launchers hold this lock shared from before classification until they hand off
     # to private run state. Try exclusively without waiting while holding the board lease.
     launch = auto_upgrade.lock()
     if not launch.acquire():
-        return False
+        return None
     try:
         entries = entries_with_occupancy(board)
         if not idle_cards(row["gpus"], gpus, entries) or runner.has_unpublished_admission(board, row["gpus"]):
@@ -596,6 +614,7 @@ def track_idle(board, sample, state, t, max_gap):
     entries = entries_with_occupancy(board)
     own_entries = {g for e in entries if e["user"] == core.USER and e["occupancy"] == "live" for g in e["gpus"]}
     seen = (core.read_private(seen_file(board)) or {}).get("slots", {})
+    # Keep tracking the accepted receipt after a compatibility no-show removes its protection.
     rows = evaluate(board, t, seen=seen, record=False)
     if board.warnings:
         return dict(boot=boot, clock=clock, t=t, clocks={})
@@ -617,7 +636,8 @@ def track_idle(board, sample, state, t, max_gap):
         since = old.get(rev, max(row["start"], t))
         at = max(row["objection_close"], since + board.limits["lapse_s"])
         if row["state"] == "standing" and t >= at:
-            release_idle(board, row, at, gpus, t)
-            continue
+            outcome = release_idle(board, row, at, gpus, t)
+            if outcome is not None:
+                continue
         clocks[rev] = since
     return dict(boot=boot, clock=clock, t=t, clocks=clocks)

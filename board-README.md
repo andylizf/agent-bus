@@ -10,7 +10,7 @@ use the board through it: `bus ls`, `bus cal`, `bus run`, `bus book`.
 - `bookings/`, `objections/` booking notices and objections to them; `seq/<k>/<n>` their receipts, receipt `n` in
   block `k` = `n` / 10000, in publication order
 - `arrivals/<booking-id>.json` the booking owner's record that a run of theirs was on the booking in time (the
-  no-show rule in older clients). Idle releases are owner-authored ended bookings with a new receipt and ordinary priority.
+  no-show rule for admission). Idle releases are owner-authored ended bookings with a new receipt and ordinary priority.
   `released_from` holds the original end and `released_revision` identifies the revision that was shortened.
 - `archive/` ended entries; `log/<user>.jsonl` each member's own log
 
