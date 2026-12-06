@@ -69,10 +69,14 @@ Limits, enforced by the tool when you publish and by every reader that acts on a
 - a booking starts at most 7 days ahead and covers at most 24 hours, with an objection window of at least 10 minutes;
 - budget: at most 96 GPU-hours of your pending, standing or lapsed bookings in any 7-day span; bookings past it are
   `over-budget`;
-- Idle release: the owner's sampler releases the rest of a standing booking after 30 minutes without an owner
-  process or live owner entry on any of its GPUs. Monitoring starts at the window start and a coverage gap
-  restarts the clock. The booking is `lapsed` and the budget is charged from the start through the release time.
-  The sampler publishes a narrowing revision with that end time so v2.0.10–v2.0.15 also see the reduced charge.
+- Idle release: the owner's sampler requires 30 minutes of observed 0% utilization on every booked GPU, with
+  at most 256 MiB per card above memory attributed to other accounts' live entries. An owner's process or live
+  entry on any booked GPU, an unidentified holder, or a gap in coverage restarts the clock. Release checks the
+  launch lock, live entries and private run state. The sampler replaces the booking with an ended charge
+  under a new receipt with no inherited priority. v2.0.10–v2.0.15 also charge the interval through release.
+  A competing notice that overlaps the retained interval defers release because it could invalidate that charge.
+  Legacy clients apply their ordinary objection window to the ended charge. A concurrent edit by the same owner
+  using a legacy client can still race the replacement.
 
 A booking's state is one of `unpublished`, meaning it has no receipt, `invalid`, `over-budget`, `conflicting`,
 `objected`, `pending`, meaning its objection window is open, `standing` and `lapsed`. Rewriting a booking with `bus book --revise <id>`

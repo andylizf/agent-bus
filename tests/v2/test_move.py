@@ -419,7 +419,7 @@ class BoardMove(BusTest):
             bookings.publish_booking(old, [0], start, end, objection_s=1)
         with self.installed_code(), core.Board.from_conf() as old:
             row, = bookings.evaluate(old, t, record=False)
-            self.assertTrue(bookings.release_idle(old, row, t))
+            self.assertTrue(bookings.release_idle(old, row, t, {0: dict(state="ok", util=0, mem_used=0, procs=[])}, t))
         self.assertEqual(self.bus_json("cal", "--all", "--json")["bookings"][0]["state"], "lapsed")
         with patch.object(core, "now", return_value=moved_at):
             move.command(str(self.root), str(self.target))

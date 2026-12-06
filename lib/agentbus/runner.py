@@ -2062,6 +2062,19 @@ def job_main(rid):
     os.execve("/bin/bash", ["bash", "-c", spec["command"]], spec["env"])
 
 
+def has_unpublished_admission(board, gpus):
+    """A launcher may have committed private state before its supervisor publishes an entry."""
+    pin = board.pin_fields()
+    for name in os.listdir(runs_dir()):
+        if not name.endswith(".json") or name.endswith((".job.json", ".admit.json")):
+            continue
+        s = core.read_private(os.path.join(runs_dir(), name)) or {}
+        if (s.get("board") == pin and s.get("host") == core.HOST and s.get("state") in NONTERMINAL
+                and set(gpus).intersection(s.get("gpus", ()))):
+            return True
+    return False
+
+
 def classify(board, rows, gpus, scheduled, t):
     """Design 4.1 at launch: (class, booking row, protection text). Refuses what the class rules forbid."""
     if scheduled:
@@ -2072,6 +2085,8 @@ def classify(board, rows, gpus, scheduled, t):
             raise Refused(f"{scheduled} is {b['user']}'s booking; --scheduled needs your own")
         if not set(gpus) <= set(b["gpus"]):
             raise Refused(f"{scheduled} covers GPUs {core.gpu_text(b['gpus'])}, not {core.gpu_text(gpus)}")
+        if b.get("released_from") or b.get("state") == "lapsed":
+            raise Refused(f"{scheduled} was released after owner idleness")
         if t >= b["end"]:
             raise Refused(f"{scheduled} ended at {time.strftime('%m-%d %H:%M', time.localtime(b['end']))}")
     other = bk.standing_active_on(rows, gpus, t, exclude=scheduled)

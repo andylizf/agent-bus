@@ -11,6 +11,7 @@ from . import core
 from .core import Refused, dumps, now
 
 SEEN_GAP_S = 30          # a reader that read the sequence this recently is watching: new slots are arrivals it saw
+IDLE_FLOOR_MIB = 256     # Allow the driver's baseline allocation on an otherwise idle card.
 SEEN_KEEP_S = 9 * 86400  # slots-seen records older than this are dropped (every booking they could order has ended)
 CHAIN_MAX = 4            # previous revisions a narrowing revision may carry
 
@@ -221,6 +222,7 @@ def evaluate(board, t=None, seen=None, entries=None, receipts=None, record=True,
             if (type(released_from) is not int or not row["start"] < row["end"] < released_from
                     or released_from - row["start"] > lim["max_len_s"]):
                 row.pop("released_from", None)
+                row.pop("released_revision", None)
             if info is None:
                 row.update(state="unpublished", why="no receipt names this revision", slot=None, order=None)
                 rows.append(row)
@@ -277,10 +279,6 @@ def evaluate(board, t=None, seen=None, entries=None, receipts=None, record=True,
                 and o.get("state") in ("standing", "pending", "lapsed")]
         mine += previous_usage(board, t, r["user"])
         for pb, pi in links:
-            # A terminal narrowing only needs the prefix it still charges. The released tail may
-            # already have been rebooked by this owner or by somebody else.
-            if r.get("released_from") and r["end"] < pb["end"]:
-                pb = dict(pb, end=r["end"])
             if invalid_why(pb, pi["receipt_time"]) or over_budget(mine, pb, lim):
                 return False
             for o in rows:
@@ -504,31 +502,88 @@ def unbook(board, bid):
     board.log("unbook", booking=bid)
 
 
-@booking_write
-def release_idle(board, row, at):
-    """Publish an owner-authored terminal narrowing that even older readers charge only through at."""
-    from . import move, runner
-
-    fd = board.wdir("bookings")
-    name = core.component(row["id"], "booking id") + ".json"
-    original = core.read_file(fd, name)
-    if (row["user"] != core.USER or original is None or original[1].st_uid != core.UID
-            or hashlib.sha256(original[0]).hexdigest() != row["revision"] or not row["start"] < at < row["end"]):
+def idle_cards(indices, gpus, entries):
+    """Require a fully observed idle card, allowing memory from a registered foreign account."""
+    if any(e["user"] == core.USER and e["occupancy"] == "live"
+           and set(indices).intersection(e["gpus"]) for e in entries):
         return False
-    old = original[0].decode()
-    previous = json.loads(old)
-    data = dumps(dict(previous, previous=old, end=at, released_from=row["end"]))
-    rev = hashlib.sha256(data).hexdigest()
-    # The old revision stays readable if claiming the new receipt fails.
-    slot = claim_receipt(board, "booking", row["id"], rev)
-    current = core.read_file(fd, name)
-    if current is None or current[0] != original[0] or current[1].st_uid != core.UID:
-        return False
-    core.replace(fd, name, data)
-    board.log("book", booking=row["id"], slot=slot, gpus=core.gpu_text(row["gpus"]),
-              start=row["start"], end=at, revision=rev[:12], released_from=row["end"])
-    move.announce(board, runner.build_version())
+    for index in indices:
+        g = gpus.get(index)
+        if (not g or g["state"] != "ok" or g.get("other")
+                or not core.is_int(g.get("util")) or g["util"] != 0
+                or not core.is_int(g.get("mem_used")) or g["mem_used"] < 0):
+            return False
+        registered = {e["user"] for e in entries if e["user"] != core.USER
+                      and e["occupancy"] == "live" and index in e["gpus"]}
+        attributed = 0
+        for p in g["procs"]:
+            uid, mem = p.get("uid"), p.get("mem")
+            # An invisible host PID may look exited inside the sampler's PID namespace.
+            if (p.get("exited") or not core.is_int(uid) or uid == core.UID or not core.is_int(mem) or mem < 0
+                    or core.owner_name(uid) not in registered):
+                return False
+            attributed += mem
+        if g["mem_used"] - attributed > IDLE_FLOOR_MIB:
+            return False
     return True
+
+
+@booking_write
+def release_idle(board, row, at, gpus, t):
+    """Replace the reservation with an ended charge whose receipt has ordinary priority."""
+    from . import auto_upgrade, move, runner
+
+    # Even older launchers hold this lock shared from before classification until they hand off
+    # to private run state. Try exclusively without waiting while holding the board lease.
+    launch = auto_upgrade.lock()
+    if not launch.acquire():
+        return False
+    try:
+        entries = entries_with_occupancy(board)
+        if not idle_cards(row["gpus"], gpus, entries) or runner.has_unpublished_admission(board, row["gpus"]):
+            return False
+        seen = (core.read_private(seen_file(board)) or {}).get("slots", {})
+        rows = evaluate(board, t, seen=seen, record=False)
+        live = next((b for b in rows if b["id"] == row["id"]), None)
+        if (board.warnings or live is None or live["state"] != "standing" or live["revision"] != row["revision"]
+                or live["user"] != core.USER or not live["start"] < at <= t < live["end"]):
+            return False
+        charge = dict(live, end=at)
+
+        def conflicts(candidates):
+            # A prior competing notice would cause legacy clients to skip the occupied prefix.
+            return any(b["user"] != core.USER and b["state"] in ("standing", "pending", "conflicting", "lapsed")
+                       and overlap(b, charge) for b in candidates)
+
+        if conflicts(rows):
+            return False
+        fd = board.wdir("bookings")
+        name = core.component(row["id"], "booking id") + ".json"
+        original = core.read_file(fd, name)
+        if (original is None or original[1].st_uid != core.UID
+                or hashlib.sha256(original[0]).hexdigest() != row["revision"]):
+            return False
+        terminal = json.loads(original[0])
+        terminal.pop("previous", None)
+        terminal.update(end=at, released_from=row["end"], released_revision=row["revision"])
+        data = dumps(terminal)
+        rev = hashlib.sha256(data).hexdigest()
+        # Keep the original readable until the replacement receipt exists. Legacy booking
+        # editors bypass bookings.lock, leaving a same-owner race between this comparison and rename.
+        slot = claim_receipt(board, "booking", row["id"], rev)
+        # Other accounts can publish while this account holds its private launch lock.
+        if conflicts(evaluate(board, t, seen=seen, record=False)) or board.warnings:
+            return False
+        current = core.read_file(fd, name)
+        if current is None or current[0] != original[0] or current[1].st_uid != core.UID:
+            return False
+        core.replace(fd, name, data)
+        board.log("book", booking=row["id"], slot=slot, gpus=core.gpu_text(row["gpus"]),
+                  start=row["start"], end=at, revision=rev[:12], released_from=row["end"])
+        move.announce(board, runner.build_version())
+        return True
+    finally:
+        launch.release()
 
 
 def track_idle(board, sample, state, t, max_gap):
@@ -541,28 +596,28 @@ def track_idle(board, sample, state, t, max_gap):
     entries = entries_with_occupancy(board)
     own_entries = {g for e in entries if e["user"] == core.USER and e["occupancy"] == "live" for g in e["gpus"]}
     seen = (core.read_private(seen_file(board)) or {}).get("slots", {})
-    rows = evaluate(board, t, seen=seen, entries=entries, record=False)
+    rows = evaluate(board, t, seen=seen, record=False)
     if board.warnings:
         return dict(boot=boot, clock=clock, t=t, clocks={})
     clocks = {}
     for row in rows:
         if row["user"] != core.USER or row["state"] not in ("standing", "pending") or not row["start"] - max_gap <= t < row["end"]:
             continue
-        targets = [gpus.get(i) for i in row["gpus"]]
-        procs = [p for gpu in targets if gpu for p in gpu["procs"] if not p.get("exited")]
-        present = bool(own_entries.intersection(row["gpus"])) or any(p.get("uid") == core.UID for p in procs)
+        present = bool(own_entries.intersection(row["gpus"])) or any(
+            p.get("uid") == core.UID and not p.get("exited")
+            for i in row["gpus"] for p in gpus.get(i, {}).get("procs", ()))
         rev = row["revision"]
         if present:
             # Old clients accept the owner's arrival as evidence of presence during their no-show interval.
             if row["start"] <= t <= max(row["start"], row["objection_close"]) + board.limits["lapse_s"]:
                 record_arrival(board, row["id"], rev, row["id"], "0" * 32, t)
             continue
-        if (any(not g or g["state"] != "ok" or g["other"] for g in targets)
-                or any(p.get("uid") is None for p in procs)):
+        if not idle_cards(row["gpus"], gpus, entries):
             continue
         since = old.get(rev, max(row["start"], t))
         at = max(row["objection_close"], since + board.limits["lapse_s"])
-        if row["state"] == "standing" and t >= at and release_idle(board, row, at):
+        if row["state"] == "standing" and t >= at:
+            release_idle(board, row, at, gpus, t)
             continue
         clocks[rev] = since
     return dict(boot=boot, clock=clock, t=t, clocks=clocks)
