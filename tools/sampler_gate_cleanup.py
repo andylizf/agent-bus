@@ -9,20 +9,25 @@ def cleanup(sysctl, prefix, sampler_unit=None):
     if not re.fullmatch(r"(?:absgate|abtsampler)[0-9a-f]{12}", prefix):
         raise ValueError(f"unexpected sampler gate prefix {prefix}")
 
-    def request(*args):
+    def request(*args, missing_ok=False):
         rc, out, err = sysctl(*args)
         if rc:
+            if missing_ok:
+                _, state, _ = sysctl("show", args[-1], "-pLoadState", "--value")
+                if state.strip() == "not-found":
+                    return out
             raise RuntimeError(f"gate cleanup {args}: {err or out}")
         return out
 
     def units(*flags):
-        return [line.split()[0] for line in request("list-units", *flags, "--plain", "--no-legend", prefix + "*")
-                .splitlines() if line.startswith(prefix)]
+        rows = request("list-units", *flags, "--plain", "--no-legend", prefix + "*").splitlines()
+        return [line.split()[0] for line in rows if line.startswith(prefix)
+                and line.split()[1:3] != ["not-found", "inactive"]]
 
     # Stop children first so the implicit parent slice has an empty cgroup.
     for unit in units("--all"):
         if unit.endswith((".service", ".scope")):
-            request("stop", unit)
+            request("stop", unit, missing_ok=True)
     if sampler_unit is not None:
         if sampler_unit != prefix + "-sampler.service":
             raise ValueError(f"unexpected gate sampler unit {sampler_unit}")
@@ -41,7 +46,7 @@ def cleanup(sysctl, prefix, sampler_unit=None):
             path = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events"
             if "populated 0" not in path.read_text().splitlines():
                 raise RuntimeError(f"gate slice still populated: {unit}")
-        request("stop", unit)
+        request("stop", unit, missing_ok=True)
     if sampler_unit is not None:
         runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
         marker_dir = runtime / "systemd" / "user" / (sampler_unit + ".d")

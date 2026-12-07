@@ -50,6 +50,7 @@ class ConservativeRelease(BusTest):
         self.assertIn("needs-reconcile", [n["event"] for n in st["notices"]])
         subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", f"{self.prefix}-orph.scope"])
         wait_for(lambda: not alive(child), 10, what="the child gone")
+        self.set_gpus()                     # the driver removes the dead context from its process list
         self.assertEqual(self.wait_state(rid, "ended", 30)["state"], "ended")
 
     def test_process_of_another_live_run_is_attributed_and_does_not_hold(self):

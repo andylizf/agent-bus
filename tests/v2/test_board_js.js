@@ -51,6 +51,12 @@ test("telemetry keeps unattributed GPUs out of the free count", () => {
   assert.match(summary, /<b>1<\/b> of 4 free/);
 });
 
+test("the board shows expired stopping entries on empty GPUs", () => {
+  const data = reading();
+  data.stalled_releases = [{ user: "alice", gpus: [3], seconds: 901 }];
+  assert.match(render(data).summary, /alice stopping for 15 min with empty GPUs\s+3/);
+});
+
 test("a scheduled tile names its owner and window", () => {
   const t = render(reading()).tiles[0];
   assert.match(t, /class="tile busy has-scheduled"/);

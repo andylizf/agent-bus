@@ -46,6 +46,44 @@ class SharedSampler(BusTest):
         self.assertEqual({p["pid"]: p["start_ticks"] for p in procs}, {999: None, 1000: 4})
         self.assertEqual({p["pid"]: p["exited"] for p in procs}, {999: True, 1000: False})
 
+    def test_stopping_board_entry_warns_only_with_all_gpus_empty_for_the_reading(self):
+        now = core.now()
+        card = dict(index=0, state="ok", procs=[], other=[], util=0, mem_used=7)
+        sample = dict(gpus=[card])
+        entry = dict(id="owner-run", user="owner", gpus=[0], state="stopping", started=now - 2000,
+                     _mtime=now, stopping_since=now - 901)
+        self.assertEqual(sampler.stalled_releases([entry], sample, now),
+                         [dict(id="owner-run", user="owner", gpus=[0], seconds=901)])
+        legacy = dict(entry, stopping_since=None, _mtime=now - 901)
+        self.assertEqual(sampler.stalled_releases([legacy], sample, now),
+                         sampler.stalled_releases([entry], sample, now))
+        for ignored in (dict(entry, stopping_since=now - 900), dict(entry, state="running"),
+                        dict(entry, gpus=[0, 1])):
+            self.assertEqual(sampler.stalled_releases([ignored], sample, now), [])
+        for reading in (None, *(dict(gpus=[dict(card, **change)]) for change in
+                                (dict(state="unknown"), dict(procs=[{}]), dict(util=1), dict(mem_used=257)))):
+            self.assertEqual(sampler.stalled_releases([entry], reading, now), [])
+
+    def test_stalled_release_appears_on_board_and_owner_doctor(self):
+        now = core.now()
+        rid = core.new_id("stalled-release")
+        entry = dict(schema=core.SCHEMA, id=rid, user=core.USER, gpus=[0], state="stopping",
+                     host=core.HOST, booking=None, run="a" * 32, started=now - 2000, until=now - 1,
+                     kind="other", exclusive=False, stopping_since=now - 901, **{"class": "backfill"})
+        self.entry_file(rid).write_text(json.dumps(entry))
+        data = page.collect(core.load_conf())
+        self.assertIn("stopping for 15 min with empty GPUs 0", page.render(data))
+        rows = page.public_feed(data)["stalled_releases"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(set(rows[0]), {"user", "gpus", "seconds"})
+        self.assertEqual(rows[0]["gpus"], [0])
+        doctor = self.bus("doctor", "--json")
+        self.assertEqual(doctor.returncode, 1, doctor.stderr)
+        checks = json.loads(doctor.stdout)["checks"]
+        stalled = [check for check in checks if check["check"] == "stalled release"]
+        self.assertEqual(stalled, [dict(check="stalled release", ok=False,
+                                        detail=f"{rid} stopping for 15 min with empty GPUs 0")])
+
     def test_interrupted_fallback_trial_releases_writer(self):
         self.sampler_proc.terminate()
         self.sampler_proc.wait(timeout=5)
@@ -85,6 +123,29 @@ with auto_upgrade.lock():
         fd = sampler._lock()
         self.assertIsNotNone(fd)
         os.close(fd)
+
+    def test_trial_publishes_snapshots_before_booking_updates_are_enabled(self):
+        sample = self.wait_sample()
+        self.sampler_proc.terminate()
+        self.sampler_proc.wait(timeout=5)
+        build = runner.installed_build()
+        state = auto_upgrade.read_state()
+        state.pop("manual_build", None)
+        state["pending"] = dict(build=build)
+        core.write_private(auto_upgrade.state_file(), state)
+        idle = self.snapshot_path().with_name("booking-idle.json")
+        idle.unlink(missing_ok=True)
+        self.sampler_proc = self.bg("sampler")  # systemd can restart the trial after removing its drop-in
+        trial = self.wait_sample(sample["started_mono"])
+        self.wait_sample(trial["started_mono"])
+        self.assertEqual(trial["pid"], self.sampler_proc.pid)
+        self.assertFalse(idle.exists())
+        state.pop("pending")
+        state["upgrades"] = [dict(build=build)]
+        core.write_private(auto_upgrade.state_file(), state)
+        published = self.wait_sample(sampler.mono())
+        self.wait_sample(published["started_mono"])
+        self.assertTrue(idle.exists())
 
     def test_waits_on_precheck_reboot_stale_missing_and_mig(self):
         sample = self.wait_sample()

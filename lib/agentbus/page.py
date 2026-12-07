@@ -35,8 +35,9 @@ def lab_user(user):
     return "Unknown user"
 
 
-def gpu_view():
-    sample = sampler.read_or_direct()
+def gpu_view(sample=None):
+    if sample is None:
+        sample = sampler.read_or_direct()
     cards = (sample or {}).get("gpus", [])
     main = {}
     for card in cards:
@@ -137,7 +138,7 @@ def public_bookings(bookings, now):
 def collect(conf, *, history=True):
     now = core.now()
     data = dict(t=now, host=core.HOST, board="", model="GPUs", entries=[], bookings=[], gpus=[], notices=[])
-    ngpus = 0
+    ngpus, local_entries = 0, []
     ledger, remaining = [], {}
     cap = core.DEFAULT_LIMITS["budget_gpu_h"]
     try:
@@ -146,6 +147,8 @@ def collect(conf, *, history=True):
                 raise core.Refused("board identity changed")
             ngpus = b.ngpus
             entries = bk.entries_with_occupancy(b)
+            if b.host == core.HOST:
+                local_entries = entries
             seen = (core.read_private(bk.seen_file(b)) or {}).get("slots", {})
             bookings = bk.evaluate(b, now, seen=seen, entries=entries, record=False)
             cap = b.limits["budget_gpu_h"]
@@ -161,9 +164,16 @@ def collect(conf, *, history=True):
     except (OSError, core.Refused):
         data["notices"].append("Board records unavailable.")
     try:
-        data["model"], data["gpus"] = gpu_view()
+        sample = sampler.read_or_direct()
+        data["model"], data["gpus"] = gpu_view(sample or {})
         if not data["gpus"]:
             raise ValueError("empty GPU listing")
+        data["stalled_releases"] = [
+            dict(user=lab_user(hold["user"]), gpus=hold["gpus"], seconds=hold["seconds"])
+            for hold in sampler.stalled_releases(local_entries, sample, now)]
+        for hold in data["stalled_releases"]:
+            data["notices"].append(f"{hold['user']} stopping for {hold['seconds'] // 60} min with "
+                                   f"empty GPUs {core.gpu_text(hold['gpus'])}")
     except (OSError, ValueError):
         data["notices"].append("Live GPU readings unavailable.")
     indexed = {g["gpu"]: g for g in data["gpus"]}
@@ -261,6 +271,9 @@ def public_feed(data):
     for key in ("model", "free_now", "next_four", "metrics"):
         if key in data:
             result[key] = data[key]
+    result["stalled_releases"] = [
+        dict(user=netid(hold["user"]), gpus=hold["gpus"], seconds=hold["seconds"])
+        for hold in data.get("stalled_releases", [])]
     return result
 
 

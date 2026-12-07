@@ -152,11 +152,14 @@ function tile(gpu, entries, slots, now) {
 
 function warnings(data, entries) {
   const states = data.gpus.map(g => gpuStatus(g, entries(g.gpu))[0]);
+  const stalled = (data.stalled_releases || []).map(hold => `<span class="chip alert unresolved">
+    ${esc(hold.user)} stopping for ${Math.floor(hold.seconds / 60)} min with empty GPUs
+    ${hold.gpus.map(Number).join(", ")}</span>`).join("");
   return [["unattributed", "in use, owner unknown"], ["offboard", "not on board"],
     ["unresolved", "with unresolved run attribution"]].map(([state, text]) => {
     const n = states.filter(s => s === state).length;
     return n ? `<span class="chip alert ${state}"><b>${n}</b> GPU${n === 1 ? "" : "s"} ${text}</span>` : "";
-  }).join("");
+  }).join("") + stalled;
 }
 
 function calendar(data, slots) {

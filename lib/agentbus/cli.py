@@ -400,7 +400,7 @@ def cmd_doctor(a):
     else:
         check("slice test", False, "skipped: no user manager")
     conf = core.load_conf()
-    ngpus = 0
+    ngpus, entries = 0, []
     try:
         with core.Board.from_conf(conf) as b:
             ngpus = b.ngpus
@@ -409,6 +409,8 @@ def cmd_doctor(a):
                      "" if b.ok else f" (pinned {conf.get('inode')} {conf.get('fsid')})"))
             check("board host", not b.host or b.host in (core.HOST, os.uname().nodename),
                   f"board host {b.host}, this host {core.HOST}")
+            if b.ok and not b.pending and b.host == core.HOST:
+                entries = b.entries()
     except (OSError, Refused) as e:
         check("board pin", False, str(e))
     try:
@@ -426,9 +428,18 @@ def cmd_doctor(a):
     check("build", os.path.exists(core.BIN()), f"{core.BIN()} -> {runner.installed_build()}; this {running}")
     sample = sampler.read()
     targets = sampler.index(sample)
+    writer = sampler.writer_build(sample)
+    installed = runner.installed_build()
+    detail = (f"{sample['source']}, seq {sample['seq']}, age {sampler.mono() - sample['ended_mono']:.1f}s"
+              if sample and not sample.get("failed") else sampler.sample_error(sample))
+    if writer and installed and writer != installed:
+        detail += f"; sampler build {writer} differs from installed build {installed}"
     check("GPU sampler", bool(targets) and all(targets.get(g, {}).get("state") == "ok" for g in range(ngpus)),
-          f"{sample['source']}, seq {sample['seq']}, age {sampler.mono() - sample['ended_mono']:.1f}s"
-          if sample else "no current snapshot")
+          detail)
+    for hold in sampler.stalled_releases(entries, sample, core.now()):
+        owner = hold["id"] if hold["user"] == core.USER else hold["user"]
+        check("stalled release", False, f"{owner} stopping for {hold['seconds'] // 60} min with "
+              f"empty GPUs {core.gpu_text(hold['gpus'])}")
     upgrade = auto_upgrade.doctor(um, lin == "yes")
     if a.json:
         out(dict(ok=all(c["ok"] for c in checks), checks=checks, build_version=running, auto_upgrade=upgrade))
@@ -628,8 +639,7 @@ def pinned_sampler_count():
 
 def prepare_sampler(pending, bus, count):
     sampler_rollout.start(pending, bus, *sampler_service_unit(bus))
-    require_sampler(bus, count, start=False, systemd=True, wait=18,
-                    build=runner.build_root(bus) if pending.get("manual") else None)
+    require_sampler(bus, count, start=False, systemd=True, wait=18, build=runner.build_root(bus))
 
 
 def cmd_upgrade_probe(a):
@@ -647,7 +657,8 @@ def cmd_upgrade_probe(a):
                 sampler_rollout.rollback(pending)
                 raise
         else:
-            require_sampler(bus, count, start=False, systemd=True)
+            sampler_rollout.finalize(pending)
+            require_sampler(bus, count, start=False, systemd=True, wait=18, build=runner.build_root(bus))
     out(dict(build=runner.build_id(), state_version=runner.STATE_VERSION))
 
 
@@ -913,7 +924,9 @@ def sampler_service_unit(bus):
     # systemd parses JSON-style quoted strings and expands percent specifiers.
     def quote(value):
         return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
-    settings = ("AGENT_BUS_SAMPLE_S", "AGENT_BUS_SAMPLE_DIR", "AGENT_BUS_NVIDIA_SMI", "AGENT_BUS_TEST_GPUS")
+    settings = ("AGENT_BUS_BIN", "AGENT_BUS_CONFIG", "AGENT_BUS_STATE", "AGENT_BUS_BUILDS",
+                "AGENT_BUS_UNIT_PREFIX", "AGENT_BUS_SAMPLE_S", "AGENT_BUS_SAMPLE_DIR",
+                "AGENT_BUS_NVIDIA_SMI", "AGENT_BUS_TEST_GPUS")
     env = "".join(f"Environment={quote(k + '=' + os.environ[k])}\n" for k in settings if k in os.environ)
     unit = os.path.join(path, name)
     content = (f"[Unit]\nDescription=agent-bus shared GPU sampler\nConditionHost={fqdn}\n"
@@ -970,7 +983,11 @@ def require_sampler(bus, count, *, start, systemd=None, wait=None, build=None):
                                and (build is None or sampler.process_build(sample["pid"]) == build)):
                 return
         if time.monotonic() >= deadline:
-            raise Refused("GPU sampler did not publish a fresh, covering snapshot")
+            detail = sampler.sample_error(sample)
+            writer = sampler.writer_build(sample)
+            if build is not None and writer and writer != runner.build_id(build):
+                detail = f"sampler build {writer} did not switch to {runner.build_id(build)}"
+            raise Refused(f"GPU sampler did not publish a fresh, covering snapshot ({detail})")
         time.sleep(0.2)
 
 

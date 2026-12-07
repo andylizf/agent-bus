@@ -183,6 +183,7 @@ def stage_unit(record, content):
 
 def start(pending, bus, unit, content):
     from . import auto_upgrade
+    from . import sampler
 
     journal = active_record_path()
     if journal.exists():
@@ -204,10 +205,17 @@ def start(pending, bus, unit, content):
                   before=before, original=original, identity=identity,
                   token=secrets.token_hex(6))
     if pending.get("manual"):
-        record.update(manual=True, bus=bus)
-        if identity is not None and original != content:
+        record["manual"] = True
+    record["bus"] = bus
+    if identity is not None:
+        if original != content or (before["ActiveState"] == "active"
+                                   and sampler.process_build(int(before.get("MainPID") or 0))
+                                   != runner.build_root(bus)):
             record["replacement"] = content
-        elif identity is not None and before["ActiveState"] == "active":
+            # v2.0.14 recovery cannot restore a replacement and clears the automatic trial journal.
+            # Use the replacement-aware journal shared with manual installs.
+            record["manual"] = True
+        elif before["ActiveState"] == "active":
             record["reused"] = True
     save(record)
     # Older upgraders cannot restore this service themselves. The helper starts before any unit mutation
@@ -228,8 +236,7 @@ def start(pending, bus, unit, content):
         ctl("link", "--runtime", str(existing))
         record["linked"] = True
         save(record)
-    if (replacing or before.get("ActiveState") == current.get("ActiveState") == "inactive"
-            or (pending.get("manual") and stopped(current))):
+    if replacing or stopped(current):
         record.pop("reused", None)
         add_marker(record)
         ctl("restart" if replacing and not stopped(current) else "start", name)
@@ -419,7 +426,7 @@ def rollback_unit(record):
 def finish(record, *, success):
     started = False
     replacing = "replacement" in record
-    if success and record.get("manual"):
+    if success and (record.get("manual") or replacing):
         if replacing:
             discard_backup(record)
     elif replacing:
@@ -452,7 +459,7 @@ def rollback(pending):
 def finalize(pending):
     from . import sampler
 
-    record = core.read_private(record_path(manual=True))
+    record = core.read_private(active_record_path())
     if not record or record.get("host") != core.HOST or record.get("transaction") != transaction(pending):
         raise Refused("sampler installation journal is unavailable")
     replacing = "replacement" in record
@@ -461,6 +468,11 @@ def finalize(pending):
     remove_marker(record)
     name = record["name"]
     current = service_state(name)
+    if not pending.get("manual"):
+        if replacing and (current["LoadState"] != "loaded" or not matches_fragment(record, current)
+                          or not current.get("FragmentPath") or not matches_replacement(record)):
+            raise Refused("permanent sampler unit could not be verified")
+        return
     if current.get("UnitFileState") != "enabled":
         record["enable_attempted"] = True
         save(record)

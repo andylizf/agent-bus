@@ -193,9 +193,9 @@ class Runs(BusTest):
         d = self.start(SLEEP)
         self.set_gpus(fail=True)
         self.bus("release", d["id"], check=True)
-        st = wait_for(lambda: (lambda s: s if s.get("release") and "nvidia-smi failed" in (s["release"].get("remains")
-                                                                                       or []) else None)(
-            self.state(d["id"])), 30, what="remains: nvidia-smi failed")
+        reason = "GPU sampler sweep failed (see sampler service log)"
+        st = wait_for(lambda: (lambda s: s if reason in s.get("release_waiting", []) else None)(
+            self.bus_json("state", d["id"])), 30, what=reason)
         self.assertEqual(st["state"], "stopping")
         self.assertEqual(json.loads(self.entry_file(d["id"]).read_text())["state"], "stopping")
         self.set_gpus()
@@ -243,9 +243,9 @@ class Runs(BusTest):
         self.assertLess(time.monotonic() - t, 5 * SCALE)
         st = self.wait_state(d["id"], "ended", 40)
         self.assertTrue(st["end_reason"].startswith("request "))
-        rep = wait_for(lambda: [x for x in self.replies(m["reply_to"]) if x.get("request_id") == m["request_id"]], 10,
-                       what="reply")
-        self.assertTrue(rep[0]["note"].startswith("released: GPUs 0 free of this job"), rep)
+        wait_for(lambda: any(x.get("request_id") == m["request_id"] and
+                             x["note"].startswith("released: GPUs 0 free of this job")
+                             for x in self.replies(m["reply_to"])), 10, what="release confirmation")
 
     def test_wrong_to_run_triggers_nothing(self):
         d = self.start(SLEEP)

@@ -36,6 +36,9 @@ class FailedScanPublishesAllGpus(BusTest):
         stray.wait()
         wait_for(lambda: self.state(d["id"]).get("gpu_view") == "unknown", 10,
                  what="the vanished PID still reported by the fake driver keeps the release held")
+        reason = f"GPU 0 still reports exited PID {stray.pid}; waiting for the driver to clear it"
+        wait_for(lambda: reason in self.bus_json("state", d["id"]).get("release_waiting", []), 10,
+                 what="bus state reports the driver's stale process row")
         self.set_gpus()
         self.wait_state(d["id"], "ended", 20)
 

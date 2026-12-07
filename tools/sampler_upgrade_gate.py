@@ -215,7 +215,7 @@ def gate(previous, manual=None):
                     assert result["candidate_selected"] == (when == "after"), result
                     assert runner.installed_build() == old
                     assert runner.unit_props(info["main_unit"], *fields) == before
-                    wait_for(lambda: not sampler_rollout.record_path().exists(), "sampler trial cleanup")
+                    wait_for(lambda: not sampler_rollout.active_record_path().exists(), "sampler trial cleanup")
                     return result["result"]
 
                 def stopped_writer(*, failed=True):
@@ -391,8 +391,9 @@ def gate(previous, manual=None):
                 original = unit_file.read_bytes()
                 assert enabled()
                 fail_trial("after")
-                assert runner.unit_props(unit, "ActiveState", "MainPID") == {
-                    "ActiveState": "active", "MainPID": str(live["pid"])}
+                restored = runner.unit_props(unit, "ActiveState", "MainPID")
+                assert restored["ActiveState"] == "active" and int(restored["MainPID"]) != live["pid"], restored
+                assert sampler.process_build(int(restored["MainPID"])) == str(ROOT), restored
                 assert enabled() and unit_file.read_bytes() == original
 
                 runner.sysctl("disable", "--now", unit)

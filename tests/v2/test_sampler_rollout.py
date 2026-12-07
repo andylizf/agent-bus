@@ -211,8 +211,10 @@ class SamplerRollout(unittest.TestCase):
     def test_finalization_cannot_accept_runtime_only_enablement(self):
         pending = dict(self.pending, manual=True)
         self.path.write_text("candidate")
-        self.patch(rollout, "service_state", return_value=dict(self.active, UnitFileState="enabled-runtime"))
+        self.patch(rollout, "service_state",
+                   return_value=dict(self.active, MainPID="123", UnitFileState="enabled-runtime"))
         self.patch(rollout, "schedule_recovery")
+        self.patch(sampler, "process_build", return_value="/new")
         rollout.start(pending, "/new/bin/bus", self.path, "candidate")
         with self.assertRaisesRegex(core.Refused, "permanent sampler unit could not be verified"):
             rollout.finalize(pending)

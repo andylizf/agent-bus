@@ -521,6 +521,9 @@ def gpu_release_check(rid, gpus, confirmed=(), *, targets=None):
             errors.append(f"GPU {g} has unattributed memory")
         for proc in gpu["procs"]:
             pid = proc["pid"]
+            if proc.get("exited"):
+                errors.append(f"GPU {g} still reports exited PID {pid}; waiting for the driver to clear it")
+                continue
             uid = sampler.process_uid(proc)
             if uid is None:
                 errors.append(f"GPU {g} has a process with unknown identity (PID {pid})")
@@ -922,13 +925,24 @@ class Supervisor:
             e["idle"] = True
         if s.get("gpu_view") == "unknown":
             e["gpu_view"] = "unknown"      # the last GPU scan failed: every GPU of the run is claimed until a good one
+        if s.get("stopping_since") is not None and e["state"] == "stopping":
+            e["stopping_since"] = s["stopping_since"]
         return e
 
     def write_entry(self, board):
         fd = board.wdir("agents")
+        cur = None
+        if self.s["entry_state"] != "stopping":
+            self.s.pop("stopping_since", None)
+        elif "stopping_since" not in self.s:
+            cur = core.read_json(fd, f"{self.rid}.json")
+            since = now()
+            if cur and cur[0].get("run") == self.s["run"] and cur[0].get("state") == "stopping":
+                since = sampler.stopping_since(cur[0], int(cur[1].st_mtime))
+            self.s["stopping_since"] = since
         data = core.dumps(self.entry()).decode()
         if data != self.s.get("_entry_written"):
-            cur = core.read_json(fd, f"{self.rid}.json")
+            cur = cur or core.read_json(fd, f"{self.rid}.json")
             if cur and cur[0].get("run") != self.s["run"]:
                 raise Refused(f"the board holds {self.rid} for another generation ({cur[0].get('run')}); not overwritten")
             core.replace(fd, f"{self.rid}.json", data.encode())
@@ -2426,4 +2440,7 @@ def cmd_state(rid):
     out["admission"] = a.get("admission")
     out["inflight"] = a.get("inflight")
     out["supervisor_lock_free"] = lock_free(os.path.join(runs_dir(), f"{rid}.lock"))
+    if s.get("state") == "stopping":
+        release = s.get("release")
+        out["release_waiting"] = (release.get("remains") if release else s.get("leader_remains")) or []
     return out

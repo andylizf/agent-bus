@@ -112,6 +112,7 @@ class FailedScanAndIdentities(BusTest):
                       what="released again after a good scan")
         stray.kill()
         stray.wait()
+        self.set_gpus()                                 # the driver removes the dead context
         self.wait_state(d["id"], "ended", 20)
 
     @unittest.skipUnless(LINUX, "/proc")

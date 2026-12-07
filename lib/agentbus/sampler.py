@@ -50,7 +50,7 @@ def snapshot_dir(*, create=False):
 
 
 def read(max_age=DISPLAY_MAX_AGE_S):
-    """The newest current-boot sample, if complete on disk and within the age limit."""
+    """The newest complete current-boot sample, usable across compatible build switches."""
     try:
         path = snapshot_dir() / "gpus.json"
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -204,6 +204,15 @@ def _lock():
         raise
 
 
+def installed_build_confirmed():
+    from . import auto_upgrade, runner
+
+    build = runner.build_id()
+    state = auto_upgrade.read_state()
+    return (runner.installed_build() == build and (state.get("pending") or {}).get("build") != build
+            and auto_upgrade.build_confirmed(state, build))
+
+
 def run(lock_fd=None):
     from . import bookings, metrics, sampler_rollout
 
@@ -213,6 +222,7 @@ def run(lock_fd=None):
     if fd is None:
         return
     notify = os.environ.get("NOTIFY_SOCKET")
+    confirmed = False
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.alarm(WATCHDOG_S)
     try:
@@ -243,7 +253,9 @@ def run(lock_fd=None):
                                   start_ticks=core.proc_ticks(os.getpid()), gpus=[], failed=True)
                 core.write_private(str(snapshot_dir(create=True) / "gpus.json"), sample)
                 seq += 1
-                conf = core.load_conf()
+                # The updater needs snapshots before confirmation. A failed trial must leave bookings untouched.
+                confirmed = confirmed or installed_build_confirmed()
+                conf = core.load_conf() if confirmed else {}
                 if conf.get("path"):
                     try:
                         with core.Board.from_conf(conf) as board:
@@ -360,8 +372,52 @@ def process_build(pid):
     return None
 
 
+def writer_build(sample):
+    from . import runner
+
+    if sample and sample.get("start_ticks") is not None and core.proc_ticks(sample["pid"]) == sample["start_ticks"]:
+        build = process_build(sample["pid"])
+        if build and core.proc_ticks(sample["pid"]) == sample["start_ticks"]:
+            return runner.build_id(build)
+    return None
+
+
+def sample_error(sample, max_age=DISPLAY_MAX_AGE_S):
+    if sample:
+        if sample.get("failed"):
+            return "GPU sampler sweep failed (see sampler service log)"
+        return "current GPU sample does not cover the requested GPUs"
+    last = read(float("inf"))
+    if last:
+        age = mono() - last["ended_mono"]
+        if age > max_age:
+            return f"GPU sampler snapshot is stale (age {age:.1f}s)"
+        return "waiting for the next GPU sampler snapshot"
+    return "no readable GPU sampler snapshot from this boot"
+
+
 def index(sample):
     return {gpu["index"]: gpu for gpu in sample["gpus"]} if sample else {}
+
+
+def stopping_since(entry, mtime):
+    since = entry.get("stopping_since")
+    return since if core.is_int(since) and since >= entry["started"] else mtime
+
+
+def stalled_releases(entries, sample, now):
+    """Report old holds only when a fresh, complete reading shows every claimed GPU empty."""
+    from . import bookings
+
+    cards = index(sample)
+    stalled = []
+    for entry in entries:
+        if entry["state"] != "stopping":
+            continue
+        age = now - stopping_since(entry, entry["_mtime"])
+        if age > 15 * 60 and bookings.idle_cards(entry["gpus"], cards, ()):
+            stalled.append(dict(id=entry["id"], user=entry["user"], gpus=entry["gpus"], seconds=int(age)))
+    return stalled
 
 
 def unattributed(gpu):
@@ -431,15 +487,16 @@ def begin_check(state):
 
 
 def qualifying(state, sample=None):
-    sample = read(core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)) if sample is None else sample
+    max_age = core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0)
+    sample = read(max_age) if sample is None else sample
     if not sample or sample.get("failed"):
-        return {}, "GPU sample unavailable (missing, failed or stale)"
+        return {}, sample_error(sample, max_age)
     if sample["boot_id"] != state.get("check_boot_id") or sample["boot_id"] != core.boot_id():
         return {}, "GPU sample is from a different boot"
     if sample["started_mono"] <= state["check_started_mono"]:
         return {}, "waiting for a GPU sample started after the check"
     age = mono() - sample["ended_mono"]
-    if not 0 <= age <= core.env_num("AGENT_BUS_DECISION_MAX_AGE_S", 30.0):
+    if not 0 <= age <= max_age:
         return {}, "GPU sample is stale"
     by_index = index(sample)
     missing = [i for i in state["gpus"] if i not in by_index]
