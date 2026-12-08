@@ -334,6 +334,9 @@ def install_timer():
             f"[Service]\nExecStart=\nExecStart={executable} adopt --all\nTimeoutStartSec={RECOVERY_TIMEOUT_S}\n")
 
 
+RESTORE_BUDGET_S = 10
+
+
 def restore_units():
     """Start the agent-bus units this account enabled that are not running: the sampler service and the upgrade
     and adopt timers. After a reboot the lingering user manager can start before /home (autofs) is mounted; it then
@@ -353,12 +356,15 @@ def restore_units():
         if adopt:
             names.append(core.component(adopt, "adopt unit") + ".timer")
         started = []
+        deadline = time.monotonic() + RESTORE_BUDGET_S     # a slow user manager must not hold up the run's pass
         for name in names:
-            if runner.sysctl("is-enabled", name)[1].strip() != "enabled":
+            if time.monotonic() > deadline:
+                break
+            if runner.sysctl("is-enabled", name, timeout=5)[1].strip() != "enabled":
                 continue                          # never enabled, or turned off by its owner: left alone
-            if runner.sysctl("is-active", name)[1].strip() in ("active", "activating", "reloading"):
-                continue
-            if runner.sysctl("start", "--no-block", name)[0] == 0:
+            if runner.sysctl("is-active", name, timeout=5)[1].strip() not in ("inactive", "failed"):
+                continue                          # running, starting, or no clear answer
+            if runner.sysctl("start", "--no-block", name, timeout=5)[0] == 0:
                 started.append(name)
         return started
     finally:

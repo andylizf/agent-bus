@@ -1977,7 +1977,7 @@ class Supervisor:
             print(f"bus: cannot check the agent-bus units: {e}", file=sys.stderr)
             return
         if started:
-            print(f"bus: started {', '.join(started)}, which were enabled but not running", file=sys.stderr)
+            print(f"bus: asked systemd to start {', '.join(started)}, which were enabled but not running", file=sys.stderr)
 
     def maybe_upgrade(self):
         """Hot update: when the installed build differs from this one, save, drop the lock and exec it."""
