@@ -214,7 +214,7 @@ class Page(unittest.TestCase):
         data["entries"][0].update(command="python /private/work.py", note="private-token", id="hidden")
         data["bookings"][0]["id"] = "private-booking"
         feed = page.public_feed(data)
-        self.assertEqual(set(feed), {"t", "board", "gpus", "entries", "bookings", "model"})
+        self.assertEqual(set(feed), {"t", "board", "gpus", "entries", "bookings", "model", "stalled_releases"})
         self.assertEqual(set(feed["gpus"][0]), {"gpu", "mem_mb", "total_mb", "util", "users", "available"})
         self.assertEqual(set(feed["entries"][0]), {"gpus", "user", "started", "until", "kind", "state"})
         self.assertEqual(set(feed["bookings"][0]), {"gpus", "user", "start", "end", "state", "objection_close"})
