@@ -300,7 +300,7 @@ def evaluate(board, t=None, seen=None, entries=None, sticky_lapsed=(), receipts=
     for r in rows:
         r.setdefault("objections", [])
         if r["state"] in ("standing", "pending") and "released_from" in r and t >= r["end"]:
-            r.update(state="lapsed", why="Released after the owner was idle")
+            r.update(state="lapsed", why="Ended before its booked end; the time used stays charged")
         elif r["state"] == "standing":
             lapse_at = max(r["start"], r["objection_close"]) + lim["lapse_s"]
             revs = [r["revision"]] + (r.get("lineage") or [])
@@ -425,6 +425,13 @@ def publish_booking(board, gpus, start, end, objection_s=None, kind="other", not
         b["previous"] = previous
     entries = entries_with_occupancy(board)
     rows = evaluate(board, t, entries=entries)
+    if revise:
+        cur = next((r for r in rows if r["id"] == bid), None)
+        if cur and cur["state"] in COUNTED and cur["start"] < t:
+            # a new revision replaces the old one in every reader's count: rewriting the start or the GPUs of a
+            # started booking would give back hours already booked
+            raise Refused(f"booking {bid} has started: `bus unbook {bid}` ends it now and keeps the time used so far "
+                          f"charged; book again for more time")
     mine = [r for r in rows if r["user"] == core.USER and r["id"] != bid
             and r.get("state") in ("pending", "standing", "lapsed")]
     mine += previous_usage(board, t, core.USER)
@@ -511,13 +518,38 @@ def withdraw_objection(board, oid):
     board.log("withdraw", objection=oid)
 
 
+COUNTED = ("pending", "standing", "lapsed")   # the states the budget counts
+
+
 @booking_write
 def unbook(board, bid):
+    """Withdraw a booking. One that has not started is removed. One that counts against the budget and has started
+    is ended now: it becomes an ended charge for the time already booked, so withdrawing never gives back used hours.
+    Returns "removed", "ended" or "kept" (it had already ended and stays charged)."""
     board.writable()
     core.component(bid, "booking id")
-    if not core.unlink_own(board.wdir("bookings"), f"{bid}.json"):
+    fd = board.wdir("bookings")
+    r = core.read_file(fd, f"{bid}.json")
+    if r is None or r[1].st_uid != core.UID:
         raise Refused(f"no booking {bid} of yours")
-    board.log("unbook", booking=bid)
+    t = now()
+    seen = (core.read_private(seen_file(board)) or {}).get("slots", {})
+    rows = evaluate(board, t, seen=seen, record=False)
+    live = next((b for b in rows if b["id"] == bid), None)
+    counted = live is not None and live["user"] == core.USER and live["state"] in COUNTED
+    if not counted or live["start"] >= t:
+        if not core.unlink_own(fd, f"{bid}.json"):
+            raise Refused(f"no booking {bid} of yours")
+        board.log("unbook", booking=bid)
+        return "removed"
+    if live.get("released_from") or live["end"] <= t:
+        return "kept"
+    if board.warnings or hashlib.sha256(r[0]).hexdigest() != live["revision"]:
+        raise Refused(f"booking {bid} changed while it was being read; try again")
+    if not _replace_with_charge(board, live, rows, t, t, seen, "unbook"):
+        raise Refused(f"booking {bid} could not be ended now: another member's booking overlaps the time already "
+                      f"used; it ends at its booked end")
+    return "ended"
 
 
 def idle_cards(indices, gpus, entries):
@@ -546,10 +578,52 @@ def idle_cards(indices, gpus, entries):
     return True
 
 
+def _replace_with_charge(board, live, rows, at, t, seen, action):
+    """Replace the owner's counted booking `live` with an ended charge for [start, at): a new revision ending at `at`
+    that records the original end. Returns False, leaving the booking as it was, when another member's notice
+    overlaps the charged interval (it could invalidate the charge) or the booking changed underneath."""
+    from . import move, runner
+
+    charge = dict(live, end=at)
+
+    def conflicts(candidates):
+        # A prior competing notice would cause legacy clients to skip the occupied prefix.
+        return any(b["user"] != core.USER and b["state"] in ("standing", "pending", "conflicting", "lapsed")
+                   and overlap(b, charge) for b in candidates)
+
+    if conflicts(rows):
+        return False
+    fd = board.wdir("bookings")
+    name = core.component(live["id"], "booking id") + ".json"
+    original = core.read_file(fd, name)
+    if (original is None or original[1].st_uid != core.UID
+            or hashlib.sha256(original[0]).hexdigest() != live["revision"]):
+        return False
+    terminal = json.loads(original[0])
+    terminal.pop("previous", None)
+    terminal.update(end=at, released_from=live["end"], released_revision=live["revision"])
+    data = dumps(terminal)
+    rev = hashlib.sha256(data).hexdigest()
+    # Keep the original readable until the replacement receipt exists. Legacy booking
+    # editors bypass bookings.lock, leaving a same-owner race between this comparison and rename.
+    slot = claim_receipt(board, "booking", live["id"], rev)
+    # Other accounts can publish while this account holds its private launch lock.
+    if conflicts(evaluate(board, t, seen=seen, record=False)) or board.warnings:
+        return False
+    current = core.read_file(fd, name)
+    if current is None or current[0] != original[0] or current[1].st_uid != core.UID:
+        return False
+    core.replace(fd, name, data)
+    board.log(action, booking=live["id"], slot=slot, gpus=core.gpu_text(live["gpus"]),
+              start=live["start"], end=at, revision=rev[:12], released_from=live["end"])
+    move.announce(board, runner.build_version())
+    return True
+
+
 @booking_write
 def release_idle(board, row, at, gpus, t):
     """Replace the reservation with an ended charge. Return None to retry after launch contention."""
-    from . import auto_upgrade, move, runner
+    from . import auto_upgrade, runner
 
     # Even older launchers hold this lock shared from before classification until they hand off
     # to private run state. Try exclusively without waiting while holding the board lease.
@@ -566,40 +640,7 @@ def release_idle(board, row, at, gpus, t):
         if (board.warnings or live is None or live["state"] != "standing" or live["revision"] != row["revision"]
                 or live["user"] != core.USER or not live["start"] < at <= t < live["end"]):
             return False
-        charge = dict(live, end=at)
-
-        def conflicts(candidates):
-            # A prior competing notice would cause legacy clients to skip the occupied prefix.
-            return any(b["user"] != core.USER and b["state"] in ("standing", "pending", "conflicting", "lapsed")
-                       and overlap(b, charge) for b in candidates)
-
-        if conflicts(rows):
-            return False
-        fd = board.wdir("bookings")
-        name = core.component(row["id"], "booking id") + ".json"
-        original = core.read_file(fd, name)
-        if (original is None or original[1].st_uid != core.UID
-                or hashlib.sha256(original[0]).hexdigest() != row["revision"]):
-            return False
-        terminal = json.loads(original[0])
-        terminal.pop("previous", None)
-        terminal.update(end=at, released_from=row["end"], released_revision=row["revision"])
-        data = dumps(terminal)
-        rev = hashlib.sha256(data).hexdigest()
-        # Keep the original readable until the replacement receipt exists. Legacy booking
-        # editors bypass bookings.lock, leaving a same-owner race between this comparison and rename.
-        slot = claim_receipt(board, "booking", row["id"], rev)
-        # Other accounts can publish while this account holds its private launch lock.
-        if conflicts(evaluate(board, t, seen=seen, record=False)) or board.warnings:
-            return False
-        current = core.read_file(fd, name)
-        if current is None or current[0] != original[0] or current[1].st_uid != core.UID:
-            return False
-        core.replace(fd, name, data)
-        board.log("book", booking=row["id"], slot=slot, gpus=core.gpu_text(row["gpus"]),
-                  start=row["start"], end=at, revision=rev[:12], released_from=row["end"])
-        move.announce(board, runner.build_version())
-        return True
+        return _replace_with_charge(board, live, rows, at, t, seen, "book")
     finally:
         launch.release()
 

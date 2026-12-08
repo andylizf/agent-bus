@@ -68,7 +68,8 @@ Limits, enforced by the tool when you publish and by every reader that acts on a
 
 - a booking starts at most 7 days ahead and covers at most 24 hours, with an objection window of at least 10 minutes;
 - budget: at most 96 GPU-hours of your pending, standing or lapsed bookings in any 7-day span; bookings past it are
-  `over-budget`;
+  `over-budget`. `bus unbook` removes a booking that has not started; one that has started ends now and stays
+  charged for the time from its start, and a started booking cannot be rewritten with `--revise`;
 - No-show: a standing booking loses admission protection after 30 minutes without qualifying owner arrival.
   The no-show deadline runs from the later of the booking start and objection close. A no-show keeps its original
   charge until the sampler records an idle release.

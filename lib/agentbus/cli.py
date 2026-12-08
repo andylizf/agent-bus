@@ -100,8 +100,10 @@ def cmd_book(a):
 def cmd_unbook(a):
     core.component(a.id, "booking id")
     with board(write=True) as b:
-        bk.unbook(b, a.id)
-    print(f"removed booking {a.id}")
+        outcome = bk.unbook(b, a.id)
+    print({"removed": f"removed booking {a.id}",
+           "ended": f"ended booking {a.id} now; the time already booked stays charged to your budget",
+           "kept": f"booking {a.id} has already ended; it stays charged to your budget"}[outcome])
 
 
 def cmd_object(a):
