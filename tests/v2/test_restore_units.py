@@ -25,7 +25,7 @@ class RestoreUnits(BusTest):
         with patch.object(runner, "sysctl", side_effect=sysctl), \
                 patch("agentbus.cli.sampler_service_name", return_value=sampler), \
                 patch.object(auto_upgrade, "unit_name", return_value="bus-auto-upgrade"), \
-                patch.dict("os.environ", {"AGENT_BUS_TIMER": "bus-adopt"}):
+                patch.object(auto_upgrade.core, "PREFIX", return_value="agentbus"):
             self.assertEqual(auto_upgrade.restore_units(), [sampler])
         self.assertIn(("start", "--no-block", sampler), calls)
         self.assertNotIn(("start", "--no-block", upgrade), calls)   # already running
@@ -48,3 +48,11 @@ class RestoreUnits(BusTest):
         with patch.object(runner, "sysctl", side_effect=sysctl), patch.object(auto_upgrade, "lock", return_value=Held()):
             self.assertEqual(auto_upgrade.restore_units(), [])
         self.assertEqual(calls, [])
+
+    def test_a_prefixed_install_never_touches_the_default_adopt_timer(self):
+        calls, sysctl = self.fake(enabled={"bus-adopt.timer"}, active=set())
+        with patch.object(runner, "sysctl", side_effect=sysctl), patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("AGENT_BUS_TIMER", None)
+            auto_upgrade.restore_units()          # the test fixture's abt* prefix
+        self.assertFalse(any(c[-1] == "bus-adopt.timer" for c in calls))

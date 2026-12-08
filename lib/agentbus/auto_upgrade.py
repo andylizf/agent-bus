@@ -347,9 +347,13 @@ def restore_units():
     try:
         if read_state().get("pending"):
             return []
-        adopt = core.component(os.environ.get("AGENT_BUS_TIMER") or "bus-adopt", "adopt unit")
+        # the adopt timer's default name carries no prefix: only the default install owns it
+        adopt = os.environ.get("AGENT_BUS_TIMER") or ("bus-adopt" if core.PREFIX() == "agentbus" else None)
+        names = [sampler_service_name(), unit_name() + ".timer"]
+        if adopt:
+            names.append(core.component(adopt, "adopt unit") + ".timer")
         started = []
-        for name in (sampler_service_name(), unit_name() + ".timer", adopt + ".timer"):
+        for name in names:
             if runner.sysctl("is-enabled", name)[1].strip() != "enabled":
                 continue                          # never enabled, or turned off by its owner: left alone
             if runner.sysctl("is-active", name)[1].strip() in ("active", "activating", "reloading"):
