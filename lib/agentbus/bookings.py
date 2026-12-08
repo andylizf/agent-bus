@@ -427,7 +427,9 @@ def publish_booking(board, gpus, start, end, objection_s=None, kind="other", not
     rows = evaluate(board, t, entries=entries)
     if revise:
         cur = next((r for r in rows if r["id"] == bid), None)
-        if cur and cur["state"] in COUNTED and cur["start"] < t:
+        if board.warnings or cur is None:
+            raise Refused(f"the board could not be read in full; booking {bid} is left as it is, try again")
+        if cur["state"] in COUNTED and cur["start"] < t:
             # a new revision replaces the old one in every reader's count: rewriting the start or the GPUs of a
             # started booking would give back hours already booked
             raise Refused(f"booking {bid} has started: `bus unbook {bid}` ends it now and keeps the time used so far "
@@ -536,7 +538,9 @@ def unbook(board, bid):
     seen = (core.read_private(seen_file(board)) or {}).get("slots", {})
     rows = evaluate(board, t, seen=seen, record=False)
     live = next((b for b in rows if b["id"] == bid), None)
-    counted = live is not None and live["user"] == core.USER and live["state"] in COUNTED
+    if board.warnings or live is None:     # an incomplete read cannot show whether the booking still counts
+        raise Refused(f"the board could not be read in full; booking {bid} is left as it is, try again")
+    counted = live["user"] == core.USER and live["state"] in COUNTED
     if not counted or live["start"] >= t:
         if not core.unlink_own(fd, f"{bid}.json"):
             raise Refused(f"no booking {bid} of yours")
@@ -544,11 +548,11 @@ def unbook(board, bid):
         return "removed"
     if live.get("released_from") or live["end"] <= t:
         return "kept"
-    if board.warnings or hashlib.sha256(r[0]).hexdigest() != live["revision"]:
+    if hashlib.sha256(r[0]).hexdigest() != live["revision"]:
         raise Refused(f"booking {bid} changed while it was being read; try again")
     if not _replace_with_charge(board, live, rows, t, t, seen, "unbook"):
-        raise Refused(f"booking {bid} could not be ended now: another member's booking overlaps the time already "
-                      f"used; it ends at its booked end")
+        raise Refused(f"booking {bid} could not be ended now (another member's booking overlaps the time already "
+                      f"used, or the booking changed while it was being ended); it is left as it is")
     return "ended"
 
 
