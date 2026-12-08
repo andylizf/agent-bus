@@ -334,6 +334,33 @@ def install_timer():
             f"[Service]\nExecStart=\nExecStart={executable} adopt --all\nTimeoutStartSec={RECOVERY_TIMEOUT_S}\n")
 
 
+def restore_units():
+    """Start the agent-bus units this account enabled that are not running: the sampler service and the upgrade
+    and adopt timers. After a reboot the lingering user manager can start before /home (autofs) is mounted; it then
+    starts none of the units enabled there and never retries, which leaves the sampler and both timers dead until
+    something starts them. Skipped while an upgrade holds the lock, since the upgrade stops and starts the sampler
+    itself. Returns the units started."""
+    from .cli import sampler_service_name
+    held = lock(shared=True)
+    if not held.acquire():
+        return []
+    try:
+        if read_state().get("pending"):
+            return []
+        adopt = core.component(os.environ.get("AGENT_BUS_TIMER") or "bus-adopt", "adopt unit")
+        started = []
+        for name in (sampler_service_name(), unit_name() + ".timer", adopt + ".timer"):
+            if runner.sysctl("is-enabled", name)[1].strip() != "enabled":
+                continue                          # never enabled, or turned off by its owner: left alone
+            if runner.sysctl("is-active", name)[1].strip() in ("active", "activating", "reloading"):
+                continue
+            if runner.sysctl("start", "--no-block", name)[0] == 0:
+                started.append(name)
+        return started
+    finally:
+        held.release()
+
+
 def lock(shared=False):
     return runner.Locked(os.path.join(core.private_dir(), "upgrade.lock"), shared=shared)
 

@@ -892,6 +892,8 @@ def notice(rid, s, hooks, event, **kw):
 
 # ------------------------------------------------------------------------------------------------ the supervisor
 
+RESTORE_UNITS_S = 300   # how often a supervisor checks that the sampler and the timers are running
+
 class Supervisor:
     def __init__(self, rid, adopt=False, fallback_child=None):
         self.rid = core.component(rid, "run id")      # before any path is built from it
@@ -1916,6 +1918,7 @@ class Supervisor:
                     s["pass_errors"] = s["pass_errors"][-20:]
                 if s["state"] not in NONTERMINAL:
                     break
+                self.maybe_restore_units()
                 self.maybe_upgrade()
                 t = time.monotonic()
                 pause = max(0.0, core.PASS_S() - (t - start))
@@ -1958,6 +1961,23 @@ class Supervisor:
         else:
             s["pending_verification"] = "systemd did not answer about the job's unit; still starting"
         return s["state"]
+
+    def maybe_restore_units(self):
+        """Every RESTORE_UNITS_S, start this account's enabled agent-bus units that a reboot left stopped."""
+        if self.s["mode"] != "systemd":
+            return
+        t = time.monotonic()
+        if getattr(self, "_restored_at", None) is not None and t - self._restored_at < RESTORE_UNITS_S:
+            return
+        self._restored_at = t
+        from . import auto_upgrade
+        try:
+            started = auto_upgrade.restore_units()
+        except (OSError, Refused) as e:
+            print(f"bus: cannot check the agent-bus units: {e}", file=sys.stderr)
+            return
+        if started:
+            print(f"bus: started {', '.join(started)}, which were enabled but not running", file=sys.stderr)
 
     def maybe_upgrade(self):
         """Hot update: when the installed build differs from this one, save, drop the lock and exec it."""
