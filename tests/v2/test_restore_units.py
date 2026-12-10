@@ -127,6 +127,22 @@ class RestoreUnits(BusTest):
             self.assertEqual(auto_upgrade.ensure_healthy(allow_spawn=True), ([], False))
             self.assertEqual(um.call_count, 1)
 
+    def test_bootstrap_caches_hung_user_manager_in_timer_needs_refresh(self):
+        auto_upgrade.unit_dir().mkdir(parents=True, exist_ok=True)
+        (auto_upgrade.unit_dir() / f"{auto_upgrade.unit_name()}.timer").write_text(auto_upgrade.TIMER_SCHEDULE)
+        auto_upgrade.settings({"enabled": "on", "timer_interval": ""})
+        with patch.object(runner, "user_manager_ok", return_value=False) as um:
+            self.assertFalse(auto_upgrade.timer_needs_refresh())
+            self.assertFalse(auto_upgrade.timer_needs_refresh())
+            self.assertEqual(um.call_count, 1)
+
+    def test_auto_timer_runs_even_when_linger_is_no(self):
+        with patch.object(runner, "user_manager_ok", return_value=True), \
+                patch.object(auto_upgrade, "linger_status", return_value="no"), \
+                patch.object(auto_upgrade, "check", return_value=("no newer release", 0)) as chk:
+            self.assertEqual(cli.main(["_auto-upgrade-timer"]), 0)
+            self.assertEqual(chk.call_count, 1)
+
     def test_cli_runs_ensure_healthy_on_user_commands_but_not_doctor(self):
         with patch.object(auto_upgrade, "bootstrap"), \
                 patch.object(auto_upgrade, "ensure_healthy") as ensure:

@@ -110,3 +110,28 @@ class UnbookGuardTests(BusTest):
         self.seed_origin(board_b)
         guard_b = guard_mod.UnbookGuard(str(board_b), state_path=guard.state_path)
         self.assertEqual(guard_b.step(t0 + 60), [])
+
+    def test_future_cancellation_conflicting_and_failed_receipt_cases(self):
+        self.seed_origin()
+        t0 = core.now()
+        with core.Board(str(self.root)).lease() as b:
+            # 1. Pre-start cancellation observed after `start` is NOT charged.
+            fut = bk.publish_booking(b, [0], t0 + 100, t0 + 3700, 1, "other", "fut-cancel")
+            # 2. Failed replacement receipt in seq/ does NOT block charging a legacy deletion.
+            started = bk.publish_booking(b, [1], t0 + 1, t0 + 3601, 1, "other", "failed-rcpt")
+            bk.claim_receipt(b, "booking", started["id"], "f" * 64)
+            # 3. Booking B overlaps A (whose objection is withdrawn) -> conflicting -> not charged.
+            b_over = bk.publish_booking(b, [2], t0 + 1, t0 + 3601, 1, "other", "conflict-b")
+        guard = guard_mod.UnbookGuard(str(self.root))
+        self.assertEqual(guard.step(t0 + 50), [])
+        (self.root / "bookings" / f"{fut['id']}.json").unlink()
+        (self.root / "bookings" / f"{started['id']}.json").unlink()
+        (self.root / "bookings" / f"{b_over['id']}.json").unlink()
+        # Fake an earlier standing booking `a_earlier` overlapping `b_over`.
+        fake_rows = [{"id": "a-earlier", "user": "otheruser", "order": 1, "slot": 1, "revision": "r1",
+                      "objection_close": t0 + 1, "state": "standing",
+                      "start": t0 + 1, "end": t0 + 3601, "gpus": [2]}]
+        with patch.object(bk, "evaluate", return_value=fake_rows):
+            recorded = guard.step(t0 + 200)
+        self.assertEqual([(r[0], r[2]["start"], r[2]["end"]) for r in recorded],
+                         [(started["id"], t0 + 1, t0 + 200)])

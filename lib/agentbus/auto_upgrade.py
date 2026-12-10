@@ -221,6 +221,24 @@ def link_to_build(link, build):
             os.unlink(tmp)
 
 
+def cached_user_manager_ok(timeout=2):
+    now = wall_time()
+    boot = core.boot_id()
+    path = health_file()
+    health = core.read_private(path) or {}
+    if health.get("boot") == boot and 0 <= now - health.get("um_at", 0) < HEALTH_CHECK_S and "um_ok" in health:
+        return bool(health["um_ok"])
+    ok = runner.user_manager_ok(timeout=timeout)
+    health["boot"] = boot
+    health["um_at"] = now
+    health["um_ok"] = bool(ok)
+    try:
+        core.write_private(path, health)
+    except OSError:
+        pass
+    return ok
+
+
 def timer_needs_refresh():
     conf = settings()
     if conf.get("enabled") == "off":
@@ -230,7 +248,7 @@ def timer_needs_refresh():
     except FileNotFoundError:
         return False
     return TIMER_SCHEDULE.encode("ascii") not in rendered or (
-        conf.get("timer_interval") != TIMER_INTERVAL and runner.user_manager_ok() and linger_status() == "yes")
+        conf.get("timer_interval") != TIMER_INTERVAL and cached_user_manager_ok() and linger_status() == "yes")
 
 
 def bootstrap_timer_needed(metadata, current, host):
@@ -389,7 +407,7 @@ def restore_units():
 
         def step_timeout():
             left = deadline - time.monotonic()
-            return min(5.0, max(0.5, left)) if left > 0 else 0
+            return min(5.0, left) if left > 0 else None
 
         for name in names:
             tmo = step_timeout()
@@ -439,7 +457,7 @@ def trigger_stale_check(state=None, health=None, now=None, *, user_ok=None):
         return False
     # Record the attempt before probing systemd so a hung user manager cannot stall consecutive commands.
     data["bg_spawned_at"] = now
-    ok = user_ok if user_ok is not None else runner.user_manager_ok(timeout=2)
+    ok = user_ok if user_ok is not None else cached_user_manager_ok(timeout=2)
     started = False
     if ok:
         svc = unit_name() + ".service"
@@ -473,7 +491,7 @@ def ensure_healthy(*, allow_spawn=True):
     changed = False
     user_ok = None
     if health.get("boot") != boot or not 0 <= now - health.get("checked_at", 0) < HEALTH_CHECK_S:
-        user_ok = runner.user_manager_ok(timeout=2)
+        user_ok = cached_user_manager_ok(timeout=2)
         if user_ok:
             started = restore_units()
         health["boot"] = boot

@@ -607,8 +607,8 @@ def cmd_auto_upgrade(a):
 
 
 def cmd_auto_timer(a):
-    if not runner.user_manager_ok() or auto_upgrade.linger_status() != "yes":
-        print('auto-upgrade: timer unavailable; run loginctl enable-linger "$USER"')
+    if not runner.user_manager_ok():
+        print('auto-upgrade: timer unavailable; user manager is not running')
         return
     result, code = auto_upgrade.check(flip)
     if runner.build_root() == runner.build_root(core.BIN()):

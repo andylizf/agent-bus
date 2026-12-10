@@ -17,18 +17,20 @@ from agentbus import core, move, runner  # noqa: E402
 from agentbus.core import Refused, now  # noqa: E402
 
 IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
 IN_DELETE = 0x00000200
 IN_NONBLOCK = 0o0004000
 
 
 def open_inotify(path):
-    """Return (fd, wd) watching deletions/moves in `path`, or (None, None) if unavailable."""
+    """Return (fd, wd) watching creations/moves/deletions in `path`, or (None, None) if unavailable."""
     try:
         libc = ctypes.CDLL("libc.so.6")
         fd = libc.inotify_init1(IN_NONBLOCK)
         if fd < 0:
             return None, None
-        wd = libc.inotify_add_watch(fd, os.fsencode(path), IN_DELETE | IN_MOVED_FROM)
+        wd = libc.inotify_add_watch(fd, os.fsencode(path), IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM)
         if wd < 0:
             os.close(fd)
             return None, None
@@ -54,7 +56,7 @@ class UnbookGuard:
         return f"{board.fsid}:{board.ino}"
 
     @staticmethod
-    def _snapshot(rows, cutoff):
+    def _snapshot(rows, cutoff, t):
         snap = {}
         for r in rows:
             if r.get("state") in bk.COUNTED and r["end"] > cutoff:
@@ -63,11 +65,13 @@ class UnbookGuard:
                     "user": r["user"],
                     "start": r["start"],
                     "end": r["end"],
-                    "gpus": len(r["gpus"]),
+                    "gpus": r["gpus"],
                     "revision": r["revision"],
                     "slot": r["slot"],
+                    "order": r["order"],
                     "objection_close": r["objection_close"],
                     "state": r["state"],
+                    "seen_at": t,
                 }
         return snap
 
@@ -95,11 +99,14 @@ class UnbookGuard:
         return data
 
     @staticmethod
-    def _superseded_or_objected(board, row, recs, seen):
+    def _non_counted(board, row, rows, recs, seen):
+        # An earlier overlapping booking whose objection was withdrawn makes `row` conflicting (not counted).
+        for other in rows:
+            if (other["user"] != row["user"] and other.get("order") is not None
+                    and other["order"] < row["order"] and other.get("state") in bk.COUNTED
+                    and bk.overlap(other, row)):
+                return True
         bid, rev = row["id"], row["revision"]
-        if any(r.get("kind") == "booking" and r.get("id") == bid and r.get("revision") != rev
-               and slot > row["slot"] for slot, r in recs.items()):
-            return True
         times = bk.sequence_times(recs, seen)
         by_rev = {}
         for slot in sorted(recs):
@@ -114,7 +121,7 @@ class UnbookGuard:
                 break
         return False
 
-    def _charge_missing(self, board, missing, t, seen):
+    def _charge_missing(self, board, missing, rows, t, seen):
         move.require_owner(board)
         cutoff = t - board.limits["budget_span_s"]
         recs = board.receipts()
@@ -131,14 +138,17 @@ class UnbookGuard:
             key = f"{row['id']}@{row['revision']}"
             if key in guard_charged:
                 continue
+            # Only charge bookings already observed alive past `start`, never pre-start cancellations.
+            if row["start"] >= row["seen_at"]:
+                continue
             charge_end = min(t, row["end"])
             if charge_end <= row["start"] or charge_end <= cutoff:
                 continue
             if os.path.lexists(os.path.join(bookings_dir, f"{row['id']}.json")):
                 continue
-            if self._superseded_or_objected(board, row, recs, seen):
+            if self._non_counted(board, row, rows, recs, seen):
                 continue
-            entry = {"charged": True, "start": row["start"], "end": charge_end, "gpus": row["gpus"]}
+            entry = {"charged": True, "start": row["start"], "end": charge_end, "gpus": len(row["gpus"])}
             usage.setdefault(row["user"], []).append(entry)
             guard_charged[key] = charge_end
             recorded.append((row["id"], row["user"], entry))
@@ -164,9 +174,9 @@ class UnbookGuard:
                 return []
             cutoff = t - board.limits["budget_span_s"]
             present = {r["id"] for r in rows}
-            missing = [row for bid, row in self.known.items() if bid not in present and row["start"] < t]
+            missing = [row for bid, row in self.known.items() if bid not in present and row["start"] < row["seen_at"]]
             if not missing:
-                self.known = self._snapshot(rows, cutoff)
+                self.known = self._snapshot(rows, cutoff, t)
                 self.save()
                 return []
         with core.Board(self.board_path).lease(exclusive=True) as board:
@@ -180,11 +190,11 @@ class UnbookGuard:
                 return []
             cutoff = t - board.limits["budget_span_s"]
             present = {r["id"] for r in rows}
-            missing = [row for bid, row in self.known.items() if bid not in present and row["start"] < t]
-            recorded = self._charge_missing(board, missing, t, seen) if missing else []
+            missing = [row for bid, row in self.known.items() if bid not in present and row["start"] < row["seen_at"]]
+            recorded = self._charge_missing(board, missing, rows, t, seen) if missing else []
             if recorded is None:
                 return []
-            self.known = self._snapshot(rows, cutoff)
+            self.known = self._snapshot(rows, cutoff, t)
             self.save()
             return recorded
 
