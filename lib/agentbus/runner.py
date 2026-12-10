@@ -1973,6 +1973,7 @@ class Supervisor:
         from . import auto_upgrade
         try:
             started = auto_upgrade.restore_units()
+            auto_upgrade.trigger_stale_check()
         except (OSError, Refused) as e:
             print(f"bus: cannot check the agent-bus units: {e}", file=sys.stderr)
             return
