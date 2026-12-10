@@ -77,6 +77,8 @@ class RestoreUnits(BusTest):
 
     def test_ensure_healthy_runs_on_boot_change_and_throttles_repeat_checks(self):
         build = runner.build_root(core.BIN())
+        if os.path.exists(auto_upgrade.health_file()):
+            os.unlink(auto_upgrade.health_file())
         with patch.object(runner, "build_root", return_value=build), \
                 patch.object(runner, "user_manager_ok", return_value=True), \
                 patch.object(auto_upgrade, "restore_units", return_value=["bus-auto-upgrade.timer"]) as restore, \
@@ -95,6 +97,8 @@ class RestoreUnits(BusTest):
 
     def test_ensure_healthy_spawns_stale_upgrade_check_with_cooldown(self):
         build = runner.build_root(core.BIN())
+        auto_upgrade.unit_dir().mkdir(parents=True, exist_ok=True)
+        (auto_upgrade.unit_dir() / f"{auto_upgrade.unit_name()}.service").write_text("[Unit]\n[Service]\n")
         core.write_private(auto_upgrade.state_file(), {
             "manual_build": runner.build_id(build),
             "last_check": time.time() - auto_upgrade.STALE_CHECK_S - 60,
@@ -102,14 +106,26 @@ class RestoreUnits(BusTest):
         with patch.object(runner, "build_root", return_value=build), \
                 patch.object(runner, "user_manager_ok", return_value=True), \
                 patch.object(auto_upgrade, "restore_units", return_value=[]), \
-                patch.object(auto_upgrade.subprocess, "Popen") as popen:
+                patch.object(runner, "sysctl", return_value=(0, "", "")) as sysctl:
             _, spawned = auto_upgrade.ensure_healthy(allow_spawn=True)
             self.assertTrue(spawned)
-            self.assertEqual(popen.call_count, 1)
-            self.assertEqual(popen.call_args[0][0][-1], "_auto-upgrade-check")
+            sysctl.assert_called_once_with("start", "--no-block", f"{auto_upgrade.unit_name()}.service", timeout=3)
             _, spawned_again = auto_upgrade.ensure_healthy(allow_spawn=True)
             self.assertFalse(spawned_again)
-            self.assertEqual(popen.call_count, 1)
+            self.assertEqual(sysctl.call_count, 1)
+
+    def test_hung_user_manager_does_not_repeat_probe_on_next_command(self):
+        build = runner.build_root(core.BIN())
+        core.write_private(auto_upgrade.state_file(), {
+            "manual_build": runner.build_id(build),
+            "last_check": time.time() - auto_upgrade.STALE_CHECK_S - 60,
+        })
+        with patch.object(runner, "build_root", return_value=build), \
+                patch.object(runner, "user_manager_ok", return_value=False) as um:
+            self.assertEqual(auto_upgrade.ensure_healthy(allow_spawn=True), ([], False))
+            self.assertEqual(um.call_count, 1)
+            self.assertEqual(auto_upgrade.ensure_healthy(allow_spawn=True), ([], False))
+            self.assertEqual(um.call_count, 1)
 
     def test_cli_runs_ensure_healthy_on_user_commands_but_not_doctor(self):
         with patch.object(auto_upgrade, "bootstrap"), \
@@ -118,10 +134,3 @@ class RestoreUnits(BusTest):
             self.assertEqual(ensure.call_count, 1)
             cli.main(["doctor"])
             self.assertEqual(ensure.call_count, 1)
-
-    def test_auto_check_runs_without_linger_when_user_manager_ok(self):
-        with patch.object(runner, "user_manager_ok", return_value=True), \
-                patch.object(auto_upgrade, "linger_status", return_value="no"), \
-                patch.object(auto_upgrade, "check", return_value=("no newer release", 0)) as chk:
-            self.assertEqual(cli.main(["_auto-upgrade-check"]), 0)
-            self.assertEqual(chk.call_count, 1)

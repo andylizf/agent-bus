@@ -345,6 +345,13 @@ def health_file():
     return os.path.join(core.private_dir(), "unit-health.json")
 
 
+def mark_installed_health():
+    try:
+        core.write_private(health_file(), {"boot": core.boot_id(), "checked_at": wall_time()})
+    except OSError:
+        pass
+
+
 def stale_check_due(state, now=None):
     if settings().get("enabled") == "off":
         return False
@@ -379,18 +386,34 @@ def restore_units():
         started = []
         reloaded = False
         deadline = time.monotonic() + RESTORE_BUDGET_S     # a slow user manager must not hold up the run's pass
+
+        def step_timeout():
+            left = deadline - time.monotonic()
+            return min(5.0, max(0.5, left)) if left > 0 else 0
+
         for name in names:
-            if time.monotonic() > deadline:
+            tmo = step_timeout()
+            if not tmo:
                 break
-            if runner.sysctl("is-enabled", name, timeout=5)[1].strip() != "enabled":
+            if runner.sysctl("is-enabled", name, timeout=tmo)[1].strip() != "enabled":
                 continue                          # never enabled, or turned off by its owner: left alone
-            if runner.sysctl("is-active", name, timeout=5)[1].strip() not in ("inactive", "failed"):
+            tmo = step_timeout()
+            if not tmo:
+                break
+            if runner.sysctl("is-active", name, timeout=tmo)[1].strip() not in ("inactive", "failed"):
                 continue                          # running, starting, or no clear answer
-            rc = runner.sysctl("start", "--no-block", name, timeout=5)[0]
-            if rc and not reloaded and time.monotonic() <= deadline:
-                reloaded = True
-                runner.sysctl("daemon-reload", timeout=5)
-                rc = runner.sysctl("start", "--no-block", name, timeout=5)[0]
+            tmo = step_timeout()
+            if not tmo:
+                break
+            rc = runner.sysctl("start", "--no-block", name, timeout=tmo)[0]
+            if rc and not reloaded:
+                tmo = step_timeout()
+                if tmo:
+                    reloaded = True
+                    runner.sysctl("daemon-reload", timeout=tmo)
+                    tmo = step_timeout()
+                    if tmo:
+                        rc = runner.sysctl("start", "--no-block", name, timeout=tmo)[0]
             if rc == 0:
                 started.append(name)
         return started
@@ -398,8 +421,8 @@ def restore_units():
         held.release()
 
 
-def trigger_stale_check(state=None, health=None, now=None):
-    """Spawn a detached auto-upgrade check when the timer check is overdue and no recent check was spawned."""
+def trigger_stale_check(state=None, health=None, now=None, *, user_ok=None):
+    """Trigger the upgrade service unit in its own systemd cgroup when the timer check is overdue."""
     build = runner.build_root()
     if os.path.dirname(build) != os.path.realpath(core.BUILDS()) or build != runner.build_root(core.BIN()):
         return False
@@ -414,25 +437,20 @@ def trigger_stale_check(state=None, health=None, now=None):
     data = core.read_private(path) or {} if health is None else health
     if 0 <= now - data.get("bg_spawned_at", 0) < BG_SPAWN_COOLDOWN_S:
         return False
-    if not runner.user_manager_ok():
-        return False
-    bus = runner.own_bus()
-    if not os.path.exists(bus):
-        return False
-    try:
-        with open(os.devnull, "rb") as devnull_in, open(os.devnull, "wb") as devnull_out:
-            subprocess.Popen([sys.executable, "-IB", bus, "_auto-upgrade-check"],
-                             stdin=devnull_in, stdout=devnull_out, stderr=devnull_out,
-                             start_new_session=True, close_fds=True)
-    except OSError:
-        return False
+    # Record the attempt before probing systemd so a hung user manager cannot stall consecutive commands.
     data["bg_spawned_at"] = now
+    ok = user_ok if user_ok is not None else runner.user_manager_ok(timeout=2)
+    started = False
+    if ok:
+        svc = unit_name() + ".service"
+        if (unit_dir() / svc).is_file():
+            started = runner.sysctl("start", "--no-block", svc, timeout=3)[0] == 0
     if health is None:
         try:
             core.write_private(path, data)
         except OSError:
             pass
-    return True
+    return started
 
 
 def ensure_healthy(*, allow_spawn=True):
@@ -455,18 +473,15 @@ def ensure_healthy(*, allow_spawn=True):
     changed = False
     user_ok = None
     if health.get("boot") != boot or not 0 <= now - health.get("checked_at", 0) < HEALTH_CHECK_S:
-        user_ok = runner.user_manager_ok()
+        user_ok = runner.user_manager_ok(timeout=2)
         if user_ok:
             started = restore_units()
         health["boot"] = boot
         health["checked_at"] = now
         changed = True
     if allow_spawn and stale_check_due(state, now) and not 0 <= now - health.get("bg_spawned_at", 0) < BG_SPAWN_COOLDOWN_S:
-        if user_ok is None:
-            user_ok = runner.user_manager_ok()
-        if user_ok:
-            spawned = trigger_stale_check(state=state, health=health, now=now)
-            changed = changed or spawned
+        spawned = trigger_stale_check(state=state, health=health, now=now, user_ok=user_ok)
+        changed = True
     if changed:
         try:
             core.write_private(path, health)

@@ -38,85 +38,155 @@ def open_inotify(path):
 
 
 class UnbookGuard:
-    def __init__(self, board_path, state_path=None):
+    def __init__(self, board_path, state_path=None, *, allow_create=False):
         self.board_path = os.path.abspath(board_path)
+        self.allow_create = allow_create
         self.state_path = state_path or os.path.join(core.private_dir(), "unbook-guard-state.json")
         saved = core.read_private(self.state_path) or {}
-        self.known = saved.get("known", {})       # booking_id -> {user, start, end, gpus, revision, state}
-        self.charged = set(saved.get("charged", []))
+        self.board_key = saved.get("board")
+        self.known = saved.get("known", {})       # booking_id -> snapshot dict
 
     def save(self):
-        # Keep only keys whose booking is still known or recent enough to matter.
-        data = {"known": self.known, "charged": sorted(self.charged)[-1000:]}
-        core.write_private(self.state_path, data)
+        core.write_private(self.state_path, {"board": self.board_key, "known": self.known})
 
-    def refresh_known(self, board, t):
-        rows = bk.evaluate(board, t, record=False)
-        if board.warnings:
-            return False, rows
-        cutoff = t - board.limits["budget_span_s"]
-        updated = {}
+    @staticmethod
+    def _board_key(board):
+        return f"{board.fsid}:{board.ino}"
+
+    @staticmethod
+    def _snapshot(rows, cutoff):
+        snap = {}
         for r in rows:
             if r.get("state") in bk.COUNTED and r["end"] > cutoff:
-                updated[r["id"]] = {
+                snap[r["id"]] = {
                     "id": r["id"],
                     "user": r["user"],
                     "start": r["start"],
                     "end": r["end"],
                     "gpus": len(r["gpus"]),
                     "revision": r["revision"],
+                    "slot": r["slot"],
+                    "objection_close": r["objection_close"],
                     "state": r["state"],
                 }
-        self.known = updated
-        return True, rows
+        return snap
 
-    def record_charges(self, missing, t):
-        if not missing:
-            return []
+    @staticmethod
+    def _read_origin_strict(board, *, allow_create):
+        origin_path = os.path.join(board.path, core.MOVE_ORIGIN)
+        try:
+            os.lstat(origin_path)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        if not exists:
+            if not allow_create:
+                raise Refused(f"{core.MOVE_ORIGIN} is absent on an unmoved board; pass --create-origin to create it")
+            return {}
+        raw = core.read_file(board.fd, core.MOVE_ORIGIN, core.MOVE_LIMIT)
+        if raw is None or raw[1].st_uid != board.creator or raw[1].st_mode & 0o022:
+            raise Refused(f"existing {core.MOVE_ORIGIN} could not be read safely")
+        try:
+            data = json.loads(raw[0])
+        except ValueError as e:
+            raise Refused(f"existing {core.MOVE_ORIGIN} is invalid JSON: {e}") from e
+        if not isinstance(data, dict):
+            raise Refused(f"existing {core.MOVE_ORIGIN} must be a JSON object")
+        return data
+
+    @staticmethod
+    def _superseded_or_objected(board, row, recs, seen):
+        bid, rev = row["id"], row["revision"]
+        if any(r.get("kind") == "booking" and r.get("id") == bid and r.get("revision") != rev
+               and slot > row["slot"] for slot, r in recs.items()):
+            return True
+        times = bk.sequence_times(recs, seen)
+        by_rev = {}
+        for slot in sorted(recs):
+            r = recs[slot]
+            by_rev.setdefault((r["kind"], r["id"], r["revision"], r["user"]), []).append(slot)
+        for o in board.objections():
+            if o.get("booking") != bid or o.get("booking_revision") != rev or o.get("user") == row["user"]:
+                continue
+            for slot in by_rev.get(("objection", o["id"], o["_sha"], o["user"]), []):
+                if not times[slot][1] and times[slot][0] < row["objection_close"]:
+                    return True
+                break
+        return False
+
+    def _charge_missing(self, board, missing, t, seen):
+        move.require_owner(board)
+        cutoff = t - board.limits["budget_span_s"]
+        recs = board.receipts()
+        origin = self._read_origin_strict(board, allow_create=self.allow_create)
+        if board.warnings:
+            return None
+        usage = {u: [e for e in entries if e.get("end", 0) > cutoff]
+                 for u, entries in (origin.get("usage") or {}).items()}
+        guard_charged = {k: v for k, v in (origin.get("guard_charged") or {}).items()
+                         if isinstance(v, (int, float)) and v > cutoff}
         recorded = []
-        with core.Board(self.board_path).lease(exclusive=True) as board:
-            move.require_owner(board)
-            cutoff = t - board.limits["budget_span_s"]
-            origin = dict(board.origin or {})
-            usage = {u: [e for e in entries if e.get("end", 0) > cutoff]
-                     for u, entries in (origin.get("usage") or {}).items()}
-            for row in missing:
-                key = f"{row['id']}@{row['revision']}"
-                if key in self.charged:
-                    continue
-                charge_end = min(t, row["end"])
-                if charge_end <= row["start"] or charge_end <= cutoff:
-                    self.charged.add(key)
-                    continue
-                if os.path.exists(os.path.join(self.board_path, "bookings", f"{row['id']}.json")):
-                    continue
-                entry = {"charged": True, "start": row["start"], "end": charge_end, "gpus": row["gpus"]}
-                usage.setdefault(row["user"], []).append(entry)
-                self.charged.add(key)
-                recorded.append((row["id"], row["user"], entry))
-            usage = {u: entries for u, entries in usage.items() if entries}
-            origin["usage"] = usage
+        bookings_dir = os.path.join(board.path, "bookings")
+        for row in missing:
+            key = f"{row['id']}@{row['revision']}"
+            if key in guard_charged:
+                continue
+            charge_end = min(t, row["end"])
+            if charge_end <= row["start"] or charge_end <= cutoff:
+                continue
+            if os.path.lexists(os.path.join(bookings_dir, f"{row['id']}.json")):
+                continue
+            if self._superseded_or_objected(board, row, recs, seen):
+                continue
+            entry = {"charged": True, "start": row["start"], "end": charge_end, "gpus": row["gpus"]}
+            usage.setdefault(row["user"], []).append(entry)
+            guard_charged[key] = charge_end
+            recorded.append((row["id"], row["user"], entry))
+        if recorded:
+            origin["usage"] = {u: entries for u, entries in usage.items() if entries}
+            origin["guard_charged"] = guard_charged
             data = core.dumps(origin)
             if len(data) > core.MOVE_LIMIT:
-                raise Refused(f".move-origin would exceed {core.MOVE_LIMIT} bytes")
+                raise Refused(f"{core.MOVE_ORIGIN} would exceed {core.MOVE_LIMIT} bytes")
             core.replace(board.fd, core.MOVE_ORIGIN, data)
         return recorded
 
     def step(self, t=None):
         t = now() if t is None else t
-        missing = []
-        bookings_dir = os.path.join(self.board_path, "bookings")
-        for bid, row in list(self.known.items()):
-            if row["start"] >= t:
-                continue
-            if not os.path.exists(os.path.join(bookings_dir, f"{bid}.json")):
-                missing.append(row)
-        recorded = self.record_charges(missing, t) if missing else []
         with core.Board(self.board_path).lease() as board:
-            ok, _ = self.refresh_known(board, t)
-        if ok or recorded:
+            bkey = self._board_key(board)
+            if self.board_key != bkey:
+                self.known = {}
+                self.board_key = bkey
+            seen = (core.read_private(bk.seen_file(board)) or {}).get("slots", {})
+            rows = bk.evaluate(board, t, seen=seen, record=False)
+            if board.warnings:
+                return []
+            cutoff = t - board.limits["budget_span_s"]
+            present = {r["id"] for r in rows}
+            missing = [row for bid, row in self.known.items() if bid not in present and row["start"] < t]
+            if not missing:
+                self.known = self._snapshot(rows, cutoff)
+                self.save()
+                return []
+        with core.Board(self.board_path).lease(exclusive=True) as board:
+            if self._board_key(board) != self.board_key:
+                self.known = {}
+                self.board_key = self._board_key(board)
+                return []
+            seen = (core.read_private(bk.seen_file(board)) or {}).get("slots", {})
+            rows = bk.evaluate(board, t, seen=seen, record=False)
+            if board.warnings:
+                return []
+            cutoff = t - board.limits["budget_span_s"]
+            present = {r["id"] for r in rows}
+            missing = [row for bid, row in self.known.items() if bid not in present and row["start"] < t]
+            recorded = self._charge_missing(board, missing, t, seen) if missing else []
+            if recorded is None:
+                return []
+            self.known = self._snapshot(rows, cutoff)
             self.save()
-        return recorded
+            return recorded
 
 
 def main(argv=None):
@@ -124,13 +194,15 @@ def main(argv=None):
     ap.add_argument("--board", default=core.DEFAULT_BOARD)
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--create-origin", action="store_true",
+                    help="allow creating .move-origin when missing (unsafe on unmoved boards)")
     a = ap.parse_args(argv)
     lock_path = os.path.join(core.private_dir(), "unbook-guard.lock")
     lk = runner.Locked(lock_path)
     if not lk.acquire():
         print("unbook-guard: another instance holds the lock", file=sys.stderr)
         return 1
-    guard = UnbookGuard(a.board)
+    guard = UnbookGuard(a.board, allow_create=a.create_origin)
     fd, _ = open_inotify(os.path.join(a.board, "bookings"))
     try:
         while True:

@@ -606,7 +606,10 @@ def cmd_auto_upgrade(a):
     return code
 
 
-def _run_auto_check():
+def cmd_auto_timer(a):
+    if not runner.user_manager_ok() or auto_upgrade.linger_status() != "yes":
+        print('auto-upgrade: timer unavailable; run loginctl enable-linger "$USER"')
+        return
     result, code = auto_upgrade.check(flip)
     if runner.build_root() == runner.build_root(core.BIN()):
         try:
@@ -616,19 +619,6 @@ def _run_auto_check():
             pass
     print(f"auto-upgrade: {result}")
     return code
-
-
-def cmd_auto_timer(a):
-    if not runner.user_manager_ok() or auto_upgrade.linger_status() != "yes":
-        print('auto-upgrade: timer unavailable; run loginctl enable-linger "$USER"')
-        return
-    return _run_auto_check()
-
-
-def cmd_auto_check(a):
-    if not runner.user_manager_ok():
-        return 0
-    return _run_auto_check()
 
 
 def cmd_auto_recover(a):
@@ -716,6 +706,7 @@ def cmd_install(a):
             raise Refused("previous upgrade recovery is incomplete; see bus doctor")
         build = copy_build(a.src)
         manual_cutover(build, count if getattr(a, "prepare_sampler", False) else None, conf)
+    auto_upgrade.mark_installed_health()
     if a.print_host:
         print(os.uname().nodename)
     else:
@@ -867,7 +858,6 @@ def parser():
     s.add_argument("--allow-major", action="store_true")
     p("_auto-upgrade-setup", lambda a: print(f"auto-upgrade: {auto_upgrade.configure('setup')}"))
     p("_auto-upgrade-timer", cmd_auto_timer)
-    p("_auto-upgrade-check", cmd_auto_check)
     p("_auto-upgrade-recover", cmd_auto_recover)
     p("_upgrade-probe", cmd_upgrade_probe).add_argument("runs", nargs="*")
     p("_sampler-trial-recover", lambda a: sampler_rollout.recover(a.token)).add_argument("token")
@@ -1031,7 +1021,7 @@ def main(argv=None):
             print(f"bus: automatic upgrade setup: {e}", file=sys.stderr)
     if a.cmd not in ("_install", "_upgrade-probe", "_sampler-trial-recover", "sampler",
                      "_auto-upgrade-setup", "_auto-upgrade-recover", "_auto-upgrade-timer",
-                     "_auto-upgrade-check", "auto-upgrade", "upgrade", "doctor", "_job", "_exec-guard"):
+                     "auto-upgrade", "upgrade", "doctor", "_job", "_exec-guard"):
         try:
             auto_upgrade.ensure_healthy()
         except (Refused, OSError):

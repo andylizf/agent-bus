@@ -225,10 +225,10 @@ def unit_query(unit, *props):
     return rc == 0 and bool(d), d
 
 
-def user_manager_ok():
+def user_manager_ok(timeout=10):
     if os.environ.get("AGENT_BUS_SYSTEMD") == "off":
         return False
-    rc, out, _ = sysctl("is-system-running", timeout=10)
+    rc, out, _ = sysctl("is-system-running", timeout=timeout)
     return out.strip() in ("running", "degraded")
 
 
