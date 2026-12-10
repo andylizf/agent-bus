@@ -365,9 +365,17 @@ class BoardMove(BusTest):
                 return SimpleNamespace(st_uid=foreign_uid, st_mode=st.st_mode, st_ctime=log_ctime)
             return st
 
+        def same_tick_marker(fd, name, *args):
+            row = by_owner(fd, name, *args)
+            if name == hb.name and row:
+                row[1].st_ctime = log_ctime
+            return row
+
         with core.Board(str(self.root)) as old, patch.object(core.os, "stat", side_effect=record_stat), \
                 patch.object(core, "owner_name", side_effect=lambda uid: "author" if uid == foreign_uid else core.USER):
             with self.assertRaisesRegex(core.Refused, r"move-capable build in the last 14 days: author"):
+                move.check_cutover(old)
+            with patch.object(core, "read_json", side_effect=same_tick_marker):
                 move.check_cutover(old)
             with patch.object(core, "read_json", side_effect=by_owner):
                 move.check_cutover(old)

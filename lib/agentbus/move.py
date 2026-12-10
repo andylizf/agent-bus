@@ -178,7 +178,10 @@ def publishers(board, entries, receipts, t, *, allow_live_runs):
         if when >= t - PUBLISHER_LOOKBACK_S:
             authors.add(user)
         prior = versions.get(user, (0, "", False))
-        if build is not None and (when > prior[0] or when == prior[0] and not is_capable):
+        # A move-capable CLI write runs board.log() and move.announce() inside one process, often in the same
+        # kernel clock tick; prefer the build marker over "unreported" on ties while keeping build mismatches conservative.
+        tie = when == prior[0] and ((is_capable and prior[1] == "unreported") or (not is_capable and build != "unreported"))
+        if build is not None and (when > prior[0] or tie):
             versions[user] = when, build, is_capable
 
     heartbeat = board.dir("agents", ".heartbeat")
