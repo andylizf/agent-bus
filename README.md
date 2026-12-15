@@ -382,7 +382,14 @@ precedence. The dashboard builds history after the owner starts the sampler. The
 measurements and board states.
 
 The page shows the [latest snapshot](https://b300-board.github.io/snapshot.html) if the feed fails and marks
-readings stale after two minutes.
+GPU readings stale after two minutes.
+
+Below Now, Storage reports three aggregate totals measured on the GPU node with `statvfs`:
+GPFS TRIDAO space, GPFS TRIDAO file count and local `/scratch` space. Each metric shows the percent used
+and the remaining GiB or file count. Expand the hourly trend to inspect readings in Eastern time.
+The snapshot publisher updates `storage.json` every ten minutes independently of GPU sampling.
+Storage readings older than 20 minutes are marked stale. The storage feed contains only these totals
+and their hourly percentages for the last year.
 
 On mac-mini, `io.github.andylizf.b300-board-live` runs `tools/board_feed.py`. It collects one reading over a
 shared SSH connection and sends the JSON to the upload-only SSH command `tools/board_upload.py`.

@@ -10,6 +10,29 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../../tools/board.js"), "utf8");
 const T = 1795663200, H = 3600, TOTAL = 275456;
 
+test("storage renders aggregate totals, preserves gaps and ages independently of GPU data", () => {
+  const elements = new Map();
+  const document = { querySelector: () => ({ content: "./snapshot.json" }), addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    } };
+  const context = { document, fetch: () => new Promise(() => {}), setInterval() {}, AbortSignal };
+  vm.runInNewContext(source, context);
+  const html = context.storageCards([[2 ** 30, 2 ** 31], [1234, 10000], [0, 2 ** 30]]);
+  assert.match(html, /50.0% used.*\s+<strong>1 <small>GiB free/);
+  assert.match(html, /1,234 <small>files free/);
+  assert.match(html, /100.0% used/);
+  assert.throws(() => context.storageCards([[1, 0], [1, 1], [0, 1]]));
+  assert.match(context.storageStatus(null, T), /unavailable/);
+  assert.doesNotMatch(context.storageStatus({t: T}, T + 900), /stale/);
+  assert.match(context.storageStatus({t: T}, T + 1201), /stale/);
+  const paths = context.storagePaths([[T, 10, 20, null], [T + H, 11, 21, 33], [T + 4*H, 14, 24, 34]],
+    t => (t - T) / H, v => v);
+  assert.match(paths, /M0.00 10.00L1.00 11.00M4.00 14.00/);
+  assert.match(paths, /local\)"[^>]*d="M1.00 33.00M4.00 34.00"/);
+});
+
 function render(data) {
   const elements = new Map();
   const document = {

@@ -370,6 +370,120 @@ async function poll() {
   }
 }
 
+const storageNames = ["GPFS TRIDAO", "GPFS TRIDAO files", "Local /scratch"];
+const series = ["shared", "files", "local"];
+const shortDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric" });
+const storageAge = 20 * 60;
+let disk = null;
+let days = 7;
+
+function storageStatus(data, now) {
+  if (!data) return "Aggregate totals only · unavailable";
+  return `Aggregate totals only · latest ${readableTime(data.t, now)} ET${now - data.t > storageAge ? " (stale)" : ""}`;
+}
+
+function storageCards(values) {
+  if (values.length !== 3) throw new Error();
+  return values.map(([free, total], i) => {
+    if (!Number.isSafeInteger(free) || !Number.isSafeInteger(total) || total <= 0 || free < 0 || free > total) throw new Error();
+    const used = 100 * (total - free) / total;
+    const left = i === 1 ? free : Math.floor(free / 2 ** 30);
+    return `<article class="tile"><h3>${storageNames[i]}<span>${used.toFixed(1)}% used</span></h3>
+      <strong>${left.toLocaleString("en-US")} <small>${i === 1 ? "files" : "GiB"} free</small></strong>
+      <span class="storage-track"><i style="width:${used}%"></i></span></article>`;
+  }).join("");
+}
+
+function storagePaths(rows, x, y) {
+  return series.map((color, i) => {
+    let last = 0;
+    const path = rows.map(r => {
+      if (r[i+1] == null) return "";
+      const move = !last || r[0] - last > 1.5 * HOUR;
+      last = r[0];
+      return (move ? "M" : "L") + x(r[0]).toFixed(2) + " " + y(r[i+1]).toFixed(2);
+    }).join("");
+    return `<path fill="none" stroke="var(--${color})" stroke-width="2" d="${path}"/>`;
+  }).join("");
+}
+
+function drawStorage() {
+  const svg = el("storage-chart");
+  if (!disk || !el("storage-trend").open || !svg.clientWidth) return;
+  const w = svg.clientWidth, end = disk.t, start = end - days * 24 * HOUR;
+  const rows = disk.history.filter(r => r[0] >= start);
+  const x = t => 41 + (w - 52) * (t - start) / (end - start);
+  const min = rows.reduce((m, r) => Math.min(m, r[1], r[2], r[3] ?? 100), 90);
+  const low = Math.floor(min / 10) * 10;
+  const y = v => 14 + 165 * (100 - v) / (100 - low);
+  const ticks = w < 520 ? 3 : 6;
+  let markup = "";
+  for (let i = 0; i <= 4; i++) {
+    const v = low + i * (100 - low) / 4;
+    markup += `<path d="M40 ${y(v)}H${w-10}" stroke="var(--line)"/><text y="${y(v)+4}">${v}%</text>`;
+  }
+  for (let i = 0; i <= ticks; i++) {
+    const t = start + (end - start) * i / ticks;
+    markup += `<text x="${x(t)}" y="203" text-anchor="${i === ticks ? "end" : i ? "middle" : "start"}">${fmt(shortDate, t)}</text>`;
+  }
+  svg.innerHTML = markup + storagePaths(rows, x, y) + '<g id="storage-cursor"></g>';
+  let idx;
+  function inspect(index) {
+    idx = Math.max(0, Math.min(rows.length - 1, index));
+    const r = rows[idx], cx = x(r[0]);
+    el("storage-cursor").innerHTML = `<path d="M${cx} 10V182" stroke="var(--muted)" stroke-dasharray="3 3"/>` +
+      series.map((c, i) => r[i+1] == null ? "" : `<circle cx="${cx}" cy="${y(r[i+1])}" r="4" fill="var(--${c})"/>`).join("");
+    el("storage-point").innerHTML = `<span>${fmt(day, r[0])} ${fmt(clock, r[0])} ET</span>` +
+      series.map((c, i) => `<span style="color:var(--${c})">${["GPFS", "Files", "Local"][i]} ${r[i+1] == null ? "–" : r[i+1].toFixed(1) + "%"}</span>`).join("");
+  }
+  svg.onpointermove = svg.onpointerdown = e => {
+    const px = e.clientX - svg.getBoundingClientRect().left;
+    let lo = 0, hi = rows.length - 1;
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (x(rows[m][0]) < px) lo = m + 1;
+      else hi = m;
+    }
+    inspect(lo && px - x(rows[lo-1][0]) < x(rows[lo][0]) - px ? lo - 1 : lo);
+  };
+  svg.onkeydown = e => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      inspect(idx + (e.key === "ArrowLeft" ? -1 : 1));
+    }
+  };
+  inspect(rows.length - 1);
+}
+
+async function pollStorage() {
+  try {
+    const response = await fetch("./storage.json", {cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw new Error();
+    const next = await response.json();
+    if (Number.isSafeInteger(next.t) && next.t > (disk?.t ?? 0) && next.t <= Date.now() / 1000 + 30) {
+      el("storage").innerHTML = storageCards(next.values);
+      el("storage").hidden = false;
+      disk = next;
+      el("storage-trend").hidden = !next.history?.length;
+      drawStorage();
+    }
+  } catch { /* Keep the last reading and its timestamp even when the snapshot is offline. */ }
+  const now = Date.now() / 1000;
+  el("storage-stamp").textContent = storageStatus(disk, now);
+  el("storage-stamp").className = !disk || now - disk.t > storageAge ? "stale" : "";
+}
+
+el("storage-trend").ontoggle = drawStorage;
+el("storage-ranges").onclick = e => {
+  if (!e.target.dataset.days) return;
+  days = Number(e.target.dataset.days);
+  for (const b of e.currentTarget.children) b.setAttribute("aria-pressed", String(b === e.target));
+  drawStorage();
+};
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(drawStorage).observe(el("storage-chart"));
+pollStorage();
+setInterval(pollStorage, 120000);
+
 poll();
 if (!snapshot) setInterval(poll, POLL);
 setInterval(stamp, 1000);

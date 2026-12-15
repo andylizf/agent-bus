@@ -25,6 +25,23 @@
     <div class="sec-head"><h2 id="h-now">Now</h2><p>Memory by user · current GPU utilization</p></div>
     <div class="tiles" id="tiles"></div>
   </section>
+  <section aria-labelledby="h-storage" id="storage-section">
+    <div class="sec-head"><h2 id="h-storage">Storage</h2><p id="storage-stamp" role="status"></p></div>
+    <div class="tiles storage" id="storage" hidden></div>
+    <details id="storage-trend" hidden>
+      <summary>Used % by hour (ET)</summary>
+      <div class="storage-controls">
+        <span class="storage-key"><span>GPFS</span><span>Files</span><span>Local</span></span>
+        <div id="storage-ranges">
+          <button type="button" data-days="7" aria-pressed="true">7D</button>
+          <button type="button" data-days="30" aria-pressed="false">30D</button>
+          <button type="button" data-days="365" aria-pressed="false">1Y</button>
+        </div>
+      </div>
+      <svg id="storage-chart" role="img" tabindex="0" aria-label="Used % by hour (ET)" aria-describedby="storage-point"></svg>
+      <output id="storage-point"></output>
+    </details>
+  </section>
   <section aria-labelledby="h-week" id="week-section" hidden></section>
   <section aria-labelledby="h-cal" id="cal-section" hidden>
     <div class="sec-head"><h2 id="h-cal">Calendar</h2><p>Previous 3 h and next 72 h · Eastern time</p></div>

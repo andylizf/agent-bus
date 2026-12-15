@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from board_feed import log, sample, stamp
+from board_storage import sample_storage
 
 
 SITE = "https://b300-board.github.io/"
@@ -117,6 +118,9 @@ def main():
         else:
             log("status=collecting")
             files["snapshot.json"] = sample(args.ssh_config, args.state_dir, max_age=30)
+            storage = sample_storage(args.ssh_config, args.state_dir)
+            if storage:
+                files["storage.json"] = storage
             summary = f"mode=snapshot data_as_of={stamp(files['snapshot.json'])}"
         remote = REMOTE
         state = args.state_dir / "organization" if args.state_dir else None
