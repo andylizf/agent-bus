@@ -67,8 +67,10 @@ def publish(state, remote, files, summary):
     if previous:
         git(repo, "fetch", "--no-tags", "--depth=1", remote, REF)
         # Only copy a previously published public snapshot. Keep its original timestamp.
-        if "snapshot.html" in files and "snapshot.json" not in files:
-            files["snapshot.json"] = git(repo, "show", "FETCH_HEAD:snapshot.json")
+        if "snapshot.html" in files:
+            for name in ("snapshot.json", "storage.json"):
+                if name not in files and git(repo, "ls-tree", "--name-only", "FETCH_HEAD", "--", name).strip() == name:
+                    files[name] = git(repo, "show", f"FETCH_HEAD:{name}")
     digest = hashlib.sha256()
     for name, content in sorted(files.items()):
         digest.update(f"{name}\0{content}\0".encode())

@@ -149,13 +149,21 @@ class Storage(unittest.TestCase):
         def fake_git(repo, *args, data=None):
             if args[0] == "ls-remote":
                 return "abc refs/heads/gh-pages"
+            if args[0] == "ls-tree":
+                return args[-1]
             if args[:2] == ("show", "FETCH_HEAD:snapshot.json"):
                 return '{"t":123}'
+            if args[:2] == ("show", "FETCH_HEAD:storage.json"):
+                return '{"t":456}'
             return "abc"
 
         with patch.object(pages, "git", side_effect=fake_git):
             pages.publish(*params)
         self.assertEqual(files["snapshot.json"], '{"t":123}')
+        del files["storage.json"]
+        with patch.object(pages, "git", side_effect=fake_git):
+            pages.publish(*params)
+        self.assertEqual(files["storage.json"], '{"t":456}')
 
 
 if __name__ == "__main__":
