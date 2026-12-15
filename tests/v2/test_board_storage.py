@@ -1,5 +1,6 @@
 """Offline fixtures for the public storage sampler."""
 
+import fcntl
 import io
 import json
 import subprocess
@@ -14,6 +15,7 @@ from unittest.mock import call, patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import board_storage as storage
+import publish_pages as pages
 
 
 T = 500000 * 3600 + 1200
@@ -119,14 +121,41 @@ class Storage(unittest.TestCase):
                 self.path.write_text(json.dumps({**snapshot(T), **fields}))
                 self.assertEqual(self.sample(), "")
         self.ssh.side_effect = None
-        self.assertEqual(json.loads(self.sample()), snapshot(T))
-        self.assertNotIn(PRIVATE, self.path.read_text())
+        self.assertEqual(self.sample(), "")
 
-    def test_cache_read_failure_still_probes(self):
-        for error in (AttributeError(PRIVATE), OverflowError(PRIVATE)):
+    def test_cache_read_failure_preserves_history(self):
+        self.path.write_text(json.dumps(snapshot(T-3600)))
+        for error in (OSError(PRIVATE), AttributeError(PRIVATE), OverflowError(PRIVATE)):
             with patch.object(Path, "read_text", side_effect=error):
-                self.assertEqual(json.loads(self.sample()), snapshot(T))
-        self.assertEqual(self.ssh.call_count, 2)
+                self.assertEqual(self.sample(), "")
+            self.assertEqual(json.loads(self.path.read_text()), snapshot(T-3600))
+        self.ssh.assert_not_called()
+
+    def test_storage_is_locked_and_published_during_gpu_failure(self):
+        (self.state / "index.html").write_text(pages.FEED)
+        args = ["publish_pages.py", "--state-dir", str(self.state), "--shell-dir", str(self.state)]
+        def collect(config, state):
+            with (state / "organization/lock").open("a") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.sample()
+
+        with patch.object(sys, "argv", args), patch.object(pages, "sample_storage", side_effect=collect), \
+                patch.object(pages, "sample", side_effect=OSError()), patch.object(pages, "publish") as publish:
+            pages.main()
+        params = publish.call_args.args
+        files = params[2]
+        self.assertEqual(json.loads(files["storage.json"]), snapshot(T))
+        self.assertNotIn("snapshot.json", files)
+        def fake_git(repo, *args, data=None):
+            if args[0] == "ls-remote":
+                return "abc refs/heads/gh-pages"
+            if args[:2] == ("show", "FETCH_HEAD:snapshot.json"):
+                return '{"t":123}'
+            return "abc"
+
+        with patch.object(pages, "git", side_effect=fake_git):
+            pages.publish(*params)
+        self.assertEqual(files["snapshot.json"], '{"t":123}')
 
 
 if __name__ == "__main__":

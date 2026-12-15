@@ -31,6 +31,8 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
     t => (t - T) / H, v => v);
   assert.match(paths, /M0.00 10.00L1.00 11.00M4.00 14.00/);
   assert.match(paths, /local\)"[^>]*d="M1.00 33.00M4.00 34.00"/);
+  const gap = context.storagePaths([[10*H + 3000, 1, 2, 3], [12*H, 4, 5, 6]], t => t/H, v => v);
+  assert.match(gap, /M10.83 1.00M12.00 4.00/);
 });
 
 function render(data) {

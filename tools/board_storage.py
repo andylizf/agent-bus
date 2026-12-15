@@ -80,8 +80,12 @@ def sample_storage(config, state):
     try:
         cached, history = _cached(path, time.time())
         stale = _snapshot(cached, history)
-    except Exception:
+    except FileNotFoundError:
         history, stale = [], ""
+    except Exception:
+        # A transient read failure must never replace a year's measurements with one point.
+        board_feed.log("storage=cache_unavailable")
+        return ""
 
     try:
         payload = board_feed.ssh(config, "della-tridao-ts", "python3 -IB -", payload=COLLECT, timeout=12)
@@ -89,11 +93,12 @@ def sample_storage(config, state):
         now = time.time()
         point = _reading(data, now)
         t = point[0]
-        if data.keys() != {"t", "values"} or now - t > 20:
+        if data.keys() != {"t", "values"} or now - t > 20 or (history and t <= history[-1][0]):
             return stale
         history = [row for row in history if t - YEAR <= row[0] and row[0] // 3600 < t // 3600]
         result = _snapshot(data, history + [point])
         board_feed.atomic_write(path, result)
         return result
     except Exception:
+        board_feed.log("storage=refresh_failed")
         return stale

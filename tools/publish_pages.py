@@ -58,7 +58,7 @@ def git(repo, *args, data=None):
     return result.stdout
 
 
-def publish(state, remote, files, digest, summary):
+def publish(state, remote, files, summary):
     repo = state / "pages.git"
     if not (repo / "HEAD").exists():
         git(repo, "init", "--bare")
@@ -66,9 +66,16 @@ def publish(state, remote, files, digest, summary):
     previous = advertised[0] if advertised else ""
     if previous:
         git(repo, "fetch", "--no-tags", "--depth=1", remote, REF)
-        if git(repo, "show", "-s", "--format=%b", "FETCH_HEAD").strip() == f"content-sha256: {digest}":
-            log(f"status=unchanged {summary}")
-            return
+        # Only copy a previously published public snapshot. Keep its original timestamp.
+        if "snapshot.html" in files and "snapshot.json" not in files:
+            files["snapshot.json"] = git(repo, "show", "FETCH_HEAD:snapshot.json")
+    digest = hashlib.sha256()
+    for name, content in sorted(files.items()):
+        digest.update(f"{name}\0{content}\0".encode())
+    digest = digest.hexdigest()
+    if previous and git(repo, "show", "-s", "--format=%b", "FETCH_HEAD").strip() == f"content-sha256: {digest}":
+        log(f"status=unchanged {summary}")
+        return
 
     last_attempt = state / "last-attempt"
     remaining = INTERVAL - (time.time() - float(last_attempt.read_text())) if last_attempt.exists() else 0
@@ -113,15 +120,7 @@ def main():
         for path in args.shell_dir.glob("board-*"):
             if path.name in index:
                 files[path.name] = path.read_text()
-        if args.dry_run:
-            summary = "mode=shell"
-        else:
-            log("status=collecting")
-            files["snapshot.json"] = sample(args.ssh_config, args.state_dir, max_age=30)
-            storage = sample_storage(args.ssh_config, args.state_dir)
-            if storage:
-                files["storage.json"] = storage
-            summary = f"mode=snapshot data_as_of={stamp(files['snapshot.json'])}"
+        summary = "mode=shell"
         remote = REMOTE
         state = args.state_dir / "organization" if args.state_dir else None
 
@@ -129,13 +128,24 @@ def main():
         log(f"status=rendered {summary}")
         sys.stdout.write(files["index.html"])
         return
-    digest = hashlib.sha256()
-    for name, content in sorted(files.items()):
-        digest.update(f"{name}\0{content}\0".encode())
     state.mkdir(parents=True, exist_ok=True)
     with (state / "lock").open("a") as lock:
+        # Serialize the history read, update and publication. GPU polling has a separate lock.
         fcntl.flock(lock, fcntl.LOCK_EX)
-        publish(state, remote, files, digest.hexdigest(), summary)
+        if not args.retire_legacy:
+            log("status=collecting")
+            storage = sample_storage(args.ssh_config, args.state_dir)
+            if storage:
+                files["storage.json"] = storage
+            try:
+                gpu = sample(args.ssh_config, args.state_dir, max_age=30)
+                summary = f"mode=snapshot data_as_of={stamp(gpu)}"
+                files["snapshot.json"] = gpu
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                if not storage:
+                    raise
+                summary = "mode=snapshot gpu=previous"
+        publish(state, remote, files, summary)
 
 
 if __name__ == "__main__":

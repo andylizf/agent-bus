@@ -399,7 +399,7 @@ function storagePaths(rows, x, y) {
     let last = 0;
     const path = rows.map(r => {
       if (r[i+1] == null) return "";
-      const move = !last || r[0] - last > 1.5 * HOUR;
+      const move = !last || Math.floor(r[0] / HOUR) !== Math.floor(last / HOUR) + 1;
       last = r[0];
       return (move ? "M" : "L") + x(r[0]).toFixed(2) + " " + y(r[i+1]).toFixed(2);
     }).join("");
@@ -468,9 +468,16 @@ async function pollStorage() {
       drawStorage();
     }
   } catch { /* Keep the last reading and its timestamp even when the snapshot is offline. */ }
+  storageStamp();
+}
+
+function storageStamp() {
   const now = Date.now() / 1000;
-  el("storage-stamp").textContent = storageStatus(disk, now);
-  el("storage-stamp").className = !disk || now - disk.t > storageAge ? "stale" : "";
+  const stamp = el("storage-stamp"), text = storageStatus(disk, now);
+  if (stamp.textContent !== text) {
+    stamp.textContent = text;
+    stamp.className = !disk || now - disk.t > storageAge ? "stale" : "";
+  }
 }
 
 el("storage-trend").ontoggle = drawStorage;
@@ -483,6 +490,7 @@ el("storage-ranges").onclick = e => {
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(drawStorage).observe(el("storage-chart"));
 pollStorage();
 setInterval(pollStorage, 120000);
+setInterval(storageStamp, 1000);
 
 poll();
 if (!snapshot) setInterval(poll, POLL);
