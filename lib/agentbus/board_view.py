@@ -617,6 +617,9 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
 #storage-chart { width: 100%; height: 212px; display: block; touch-action: pan-y; }
 #storage-chart text { fill: var(--ink-2); font: 12px var(--body); }
 #storage-point { display: flex; flex-wrap: wrap; gap: 4px 15px; min-height: 1.5em; }
+.storage-users { margin-top: 16px; --meter: var(--shared); }
+.storage-users h3 { margin: 0 0 8px; font: 600 16px/1.35 var(--body); }
+.storage-users td.share { width: 30%; vertical-align: middle; }
 @media (max-width: 760px) {
   .tiles.storage { grid-template-columns: minmax(0, 1fr); }
   .storage .tile { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 9px; padding: 14px; }

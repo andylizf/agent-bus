@@ -1,17 +1,23 @@
-"""Public B300 filesystem totals and hourly usage history."""
+"""Public B300 filesystem totals, per-user TRIDAO usage and hourly usage history."""
 
 import json
+import re
 import time
 
 import board_feed
 
 
 YEAR = 365 * 86400
+USERS_KEEP = 86400   # a per-user table this old is dropped rather than shown while the quota metrics stay unreachable
+NETID = re.compile(r"[a-z][a-z0-9]{1,15}")
 COLLECT = r'''
 import json
 import os
+import pwd
 import subprocess
 import time
+import urllib.parse
+import urllib.request
 
 def filesystem(path, expected):
     kind = subprocess.check_output(["findmnt", "-no", "FSTYPE", "-T", path], text=True)
@@ -22,10 +28,40 @@ def filesystem(path, expected):
 def space(fs):
     return [fs.f_bavail * fs.f_frsize, fs.f_blocks * fs.f_frsize]
 
+def quota(metric, offset=""):
+    # The cluster's GPFS quota metrics, the source `checkquota` reads; GPFS charges each file to its owner.
+    expr = metric + '{filesetname="TRIDAO",fs="della.gpfs",quota_type="USR"}' + offset
+    url = "http://cluster-stats:8480/api/v1/query?" + urllib.parse.urlencode({"query": expr})
+    with urllib.request.urlopen(url, timeout=4) as response:
+        return {m["metric"]["uid"]: float(m["value"][1]) for m in json.load(response)["data"]["result"]}
+
+def users():
+    size = quota("gpfs_quota_block_usage_bytes")
+    files = quota("gpfs_quota_files_usage")
+    week = quota("gpfs_quota_block_usage_bytes", " offset 7d")
+    rows = []
+    for uid, used in size.items():
+        if used < 2 ** 30:
+            continue
+        try:
+            name = pwd.getpwuid(int(uid)).pw_name
+        except (KeyError, ValueError):
+            continue
+        rows.append([name, int(used), int(files.get(uid, 0)), int(used - week[uid]) if uid in week else None])
+    return sorted(rows, key=lambda row: -row[1])
+
+try:
+    by_user = dict(t=int(time.time()), rows=users())
+except Exception:
+    by_user = None   # totals still publish while the quota metrics are unreachable
+# Measured after the quota queries, so the publisher's 20 s freshness check covers only the ssh hop.
 shared = filesystem("/scratch/gpfs/TRIDAO", "gpfs")
 local = filesystem("/scratch", "xfs")
 values = [space(shared), [shared.f_favail, shared.f_files], space(local)]
-print(json.dumps(dict(t=int(time.time()), values=values)))
+reading = dict(t=int(time.time()), values=values)
+if by_user is not None:
+    reading["users"] = by_user
+print(json.dumps(reading))
 '''
 
 
@@ -46,16 +82,34 @@ def _reading(data, now):
     return point
 
 
-def _snapshot(data, history):
-    return json.dumps(dict(t=data["t"], values=data["values"], history=history),
-                      separators=(",", ":"), allow_nan=False)
+def _users(users, t):
+    if not isinstance(users, dict) or users.keys() != {"t", "rows"} or not isinstance(users["rows"], list):
+        raise ValueError
+    if type(users["t"]) is not int or not 0 < users["t"] <= t or len(users["rows"]) > 500:
+        raise ValueError
+    for row in users["rows"]:
+        if not isinstance(row, list) or len(row) != 4 or type(row[0]) is not str or not NETID.fullmatch(row[0]):
+            raise ValueError
+        if any(type(v) is not int or v < 0 for v in row[1:3]) or not (row[3] is None or type(row[3]) is int):
+            raise ValueError
+    return users
+
+
+def _snapshot(data, history, users=None):
+    out = dict(t=data["t"], values=data["values"], history=history)
+    if users is not None:
+        out["users"] = users
+    return json.dumps(out, separators=(",", ":"), allow_nan=False)
 
 
 def _cached(path, now):
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.keys() != {"t", "values", "history"} or not isinstance(data["history"], list):
+    if not {"t", "values", "history"} <= data.keys() <= {"t", "values", "history", "users"} \
+            or not isinstance(data["history"], list):
         raise ValueError
     latest = _reading(data, now)
+    if "users" in data:
+        _users(data["users"], data["t"])
     hours = {}
     for row in data["history"]:
         if not isinstance(row, list) or len(row) != 4:
@@ -79,24 +133,29 @@ def sample_storage(config, state):
     path = state / "storage.json"
     try:
         cached, history = _cached(path, time.time())
-        stale = _snapshot(cached, history)
+        kept = cached.get("users")
+        stale = _snapshot(cached, history, kept)
     except FileNotFoundError:
-        history, stale = [], ""
+        history, stale, kept = [], "", None
     except Exception:
         # A transient read failure must never replace a year's measurements with one point.
         board_feed.log("storage=cache_unavailable")
         return ""
 
     try:
-        payload = board_feed.ssh(config, "della-tridao-ts", "python3 -IB -", payload=COLLECT, timeout=12)
+        payload = board_feed.ssh(config, "della-tridao-ts", "python3 -IB -", payload=COLLECT, timeout=20)
         data = json.loads(payload)
         now = time.time()
         point = _reading(data, now)
         t = point[0]
-        if data.keys() != {"t", "values"} or now - t > 20 or (history and t <= history[-1][0]):
+        if not {"t", "values"} <= data.keys() <= {"t", "values", "users"} or now - t > 20 \
+                or (history and t <= history[-1][0]):
             return stale
+        users = _users(data["users"], t) if "users" in data else kept
+        if users is not None and t - users["t"] > USERS_KEEP:
+            users = None
         history = [row for row in history if t - YEAR <= row[0] and row[0] // 3600 < t // 3600]
-        result = _snapshot(data, history + [point])
+        result = _snapshot(data, history + [point], users)
         board_feed.atomic_write(path, result)
         return result
     except Exception:

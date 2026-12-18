@@ -378,8 +378,26 @@ let disk = null;
 let days = 7;
 
 function storageStatus(data, now) {
-  if (!data) return "Aggregate totals only · unavailable";
-  return `Aggregate totals only · latest ${readableTime(data.t, now)} ET${now - data.t > storageAge ? " (stale)" : ""}`;
+  if (!data) return "Unavailable";
+  return `Latest ${readableTime(data.t, now)} ET${now - data.t > storageAge ? " (stale)" : ""}`;
+}
+
+// GPFS TRIDAO space and files charged to each account, from the cluster's quota metrics; the bar is the share of the
+// fileset's space limit.
+function storageUsers(users, limit) {
+  if (!users || !Array.isArray(users.rows) || !users.rows.length) return "";
+  const tib = bytes => (bytes / 2 ** 40).toFixed(2);
+  const change = bytes => bytes == null ? "–" : (bytes >= 0 ? "+" : "−") + Math.round(Math.abs(bytes) / 2 ** 30).toLocaleString("en-US") + " GiB";
+  const rows = users.rows.map(([user, bytes, files, week]) => {
+    if (!Number.isSafeInteger(bytes) || !Number.isSafeInteger(files)) throw new Error();
+    const share = Math.min(100, 100 * bytes / limit);
+    return `<tr><td><b>${esc(user)}</b></td><td class="num">${tib(bytes)} TiB</td>
+      <td class="share"><span class="storage-track"><i style="width:${share.toFixed(2)}%"></i></span></td>
+      <td class="num">${(files / 1e6).toFixed(2)} M</td><td class="num">${change(week)}</td></tr>`;
+  }).join("");
+  return `<h3 id="h-storage-users">GPFS TRIDAO by user</h3><div class="table-scroll"><table aria-labelledby="h-storage-users">
+    <thead><tr><th>User</th><th>Space</th><th>Share of ${tib(limit)} TiB</th><th>Files</th><th>7-day change</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
 }
 
 function storageCards(values) {
@@ -463,6 +481,8 @@ async function pollStorage() {
     if (Number.isSafeInteger(next.t) && next.t > (disk?.t ?? 0) && next.t <= Date.now() / 1000 + 30) {
       el("storage").innerHTML = storageCards(next.values);
       el("storage").hidden = false;
+      el("storage-users").innerHTML = storageUsers(next.users, next.values[0][1]);
+      el("storage-users").hidden = !next.users?.rows?.length;
       disk = next;
       el("storage-trend").hidden = !next.history?.length;
       drawStorage();

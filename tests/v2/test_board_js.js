@@ -24,7 +24,15 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
   assert.match(html, /1,234 <small>files free/);
   assert.match(html, /100.0% used/);
   assert.throws(() => context.storageCards([[1, 0], [1, 1], [0, 1]]));
-  assert.match(context.storageStatus(null, T), /unavailable/);
+  assert.match(context.storageStatus(null, T), /Unavailable/);
+  assert.equal(context.storageUsers(undefined, 2 ** 40), "");
+  assert.equal(context.storageUsers({t: T, rows: []}, 2 ** 40), "");
+  const users = context.storageUsers({t: T, rows: [["ab<1", 2 ** 39, 1500000, -3 * 2 ** 30], ["cd2", 2 ** 41, 0, null]]}, 2 ** 40);
+  assert.match(users, /<b>ab&lt;1<\/b><\/td><td class="num">0.50 TiB/);
+  assert.match(users, /width:50.00%.*\s+<td class="num">1.50 M<\/td><td class="num">−3 GiB/);
+  assert.match(users, /width:100.00%.*\s+<td class="num">0.00 M<\/td><td class="num">–/);
+  assert.match(users, /Share of 1.00 TiB/);
+  assert.throws(() => context.storageUsers({t: T, rows: [["ab", 1.5, 0, null]]}, 2 ** 40));
   assert.doesNotMatch(context.storageStatus({t: T}, T + 900), /stale/);
   assert.match(context.storageStatus({t: T}, T + 1201), /stale/);
   const paths = context.storagePaths([[T, 10, 20, null], [T + H, 11, 21, 33], [T + 4*H, 14, 24, 34]],

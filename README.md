@@ -388,8 +388,11 @@ Below Now, Storage reports three aggregate totals measured on the GPU node with 
 GPFS TRIDAO space, GPFS TRIDAO file count and local `/scratch` space. Each metric shows the percent used
 and the remaining GiB or file count. Expand the hourly trend to inspect readings in Eastern time.
 The snapshot publisher updates `storage.json` every ten minutes independently of GPU sampling.
-Storage readings older than 20 minutes are marked stale. The storage feed contains only these totals
-and their hourly percentages for the last year.
+Storage readings older than 20 minutes are marked stale. Below the totals, a table lists the GPFS TRIDAO space
+and file count charged to each account holding at least 1 GiB, with its share of the fileset's space limit and its
+change over 7 days. These come from the cluster's GPFS quota metrics, the source `checkquota` reads, so files in
+private directories count toward their owner. While those metrics are unreachable the last table stays for up to
+a day. The storage feed contains these totals, the per-account table and the hourly percentages for the last year.
 
 On mac-mini, `io.github.andylizf.b300-board-live` runs `tools/board_feed.py`. It collects one reading over a
 shared SSH connection and sends the JSON to the upload-only SSH command `tools/board_upload.py`.

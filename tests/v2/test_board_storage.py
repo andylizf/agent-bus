@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,7 @@ class Storage(unittest.TestCase):
         local = SimpleNamespace(f_bavail=0, f_blocks=1, f_frsize=512)
         output = io.StringIO()
         with patch("subprocess.check_output", side_effect=["gpfs\n", "xfs\n"]) as find, \
+                patch("urllib.request.urlopen", side_effect=OSError(PRIVATE)), \
                 patch("os.statvfs", side_effect=[shared, local]) as stat, redirect_stdout(output):
             exec(storage.COLLECT, {})
         paths = ["/scratch/gpfs/TRIDAO", "/scratch"]
@@ -59,7 +61,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(json.loads(result), snapshot(T))
         self.assertEqual(self.path.read_text(), result)
         self.ssh.assert_called_once_with("fixture", "della-tridao-ts", "python3 -IB -",
-                                         payload=storage.COLLECT, timeout=12)
+                                         payload=storage.COLLECT, timeout=20)
         self.clock.return_value = T + 1
         self.ssh.return_value = json.dumps(dict(t=T + 1, values=VALUES))
         self.assertEqual(json.loads(self.sample()), snapshot(T + 1))
@@ -68,9 +70,56 @@ class Storage(unittest.TestCase):
     def test_wrong_mount_never_sampled(self):
         for kinds in (["xfs"], ["gpfs", "ext4"]):
             with patch("subprocess.check_output", side_effect=kinds), patch("os.statvfs") as stat, \
+                    patch("urllib.request.urlopen", side_effect=OSError(PRIVATE)), \
                     self.assertRaises(SystemExit):
                 exec(storage.COLLECT, {})
             self.assertEqual(stat.call_count, len(kinds) - 1)
+
+    def test_users_collected_kept_and_expired(self):
+        metrics = {"gpfs_quota_block_usage_bytes": {"1001": 3 * 2 ** 40, "1002": 2 ** 20, "1003": 2 ** 31},
+                   "gpfs_quota_files_usage": {"1001": 5000, "1003": 7}}
+        week = {"1001": 2 ** 40}
+
+        def urlopen(url, timeout):
+            expr = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["query"][0]
+            data = week if "offset 7d" in expr else metrics[expr.split("{", 1)[0]]
+            body = dict(data=dict(result=[dict(metric=dict(uid=u), value=[0, str(v)]) for u, v in data.items()]))
+            return io.BytesIO(json.dumps(body).encode())
+
+        names = {1001: "ab1234", 1003: "cd5678"}
+        shared = SimpleNamespace(f_bavail=1, f_blocks=3, f_frsize=4096, f_favail=7, f_files=10)
+        local = SimpleNamespace(f_bavail=0, f_blocks=1, f_frsize=512)
+        output = io.StringIO()
+        with patch("subprocess.check_output", side_effect=["gpfs\n", "xfs\n"]), \
+                patch("urllib.request.urlopen", side_effect=urlopen), \
+                patch("pwd.getpwuid", side_effect=lambda uid: SimpleNamespace(pw_name=names[uid])), \
+                patch("os.statvfs", side_effect=[shared, local]), redirect_stdout(output):
+            exec(storage.COLLECT, {})
+        reading = json.loads(output.getvalue())
+        rows = [["ab1234", 3 * 2 ** 40, 5000, 2 * 2 ** 40], ["cd5678", 2 ** 31, 7, None]]
+        self.assertEqual(reading["users"]["rows"], rows)
+        reading["t"] = reading["users"]["t"] = T
+        self.ssh.return_value = json.dumps(reading)
+        self.assertEqual(json.loads(self.sample())["users"], dict(t=T, rows=rows))
+        # A reading without users keeps the last table for a day, then drops it.
+        self.clock.return_value = T + 600
+        self.ssh.return_value = json.dumps(dict(t=T + 600, values=VALUES))
+        self.assertEqual(json.loads(self.sample())["users"], dict(t=T, rows=rows))
+        self.clock.return_value = T + 86401
+        self.ssh.return_value = json.dumps(dict(t=T + 86401, values=VALUES))
+        self.assertNotIn("users", json.loads(self.sample()))
+
+    def test_invalid_users_rejected(self):
+        old = snapshot(T - 600)
+        self.path.write_text(json.dumps(old))
+        good = ["ab1234", 1, 1, None]
+        for users in (PRIVATE, dict(t=T, rows=[good], extra=1), dict(t=T + 1, rows=[good]),
+                      *(dict(t=T, rows=[row]) for row in
+                        (["AB1234", 1, 1, 0], [PRIVATE, 1, 1, 0], ["ab1234", -1, 1, 0], ["ab1234", 1, 1.5, 0],
+                         ["ab1234", 1, 1, "x"], ["ab1234", 1, 1], ["ab1234", True, 1, 0]))):
+            with self.subTest(users=users):
+                self.ssh.return_value = json.dumps(dict(t=T, values=VALUES, users=users))
+                self.assertEqual(json.loads(self.sample()), old)
 
     def test_rolling_year_latest_per_utc_hour(self):
         old = snapshot(T - 600)
