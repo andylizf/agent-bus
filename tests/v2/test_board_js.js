@@ -26,19 +26,25 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
   assert.deepEqual(list.map(d => d.level), ["", "full", "full", "", "", ""]);
   assert.equal(Math.round(list[1].days), 7);
   const alerts = context.storageAlerts(list);
-  assert.deepEqual(Array.from(alerts), ["Shared disk files 90.0% used, full in about 7 days at the last 7 days' pace",
-    "della-tridao /scratch is full"]);
+  assert.deepEqual(Array.from(alerts), ["Shared disk full in about 7 days (file count)", "della-tridao /scratch is full"]);
+  assert.equal(context.storageBanner(alerts), "<b>Shared disk full in about 7 days (file count).</b> della-tridao /scratch " +
+    "is full. When a disk fills, writes to it fail for everyone.");
+  assert.equal(context.storageBanner(alerts.slice(0, 1)), "<b>Shared disk full in about 7 days (file count).</b> After " +
+    "that, writes fail for everyone.");
+  assert.equal(context.storageBanner([]), "");
   const html = context.storageCards(list);
-  assert.match(html, /1.0 TiB <small>left of 2.0 TiB/);
-  assert.match(html, /tile full.*\s+<strong>0.0 M <small>left of 0.0 M.*\s+.*\+0.0 M in 7 days · <b>full in about 7 days/);
-  assert.match(context.storageLocal(list), /<span class="full">\/scratch 0 GiB free \(100% used\)<\/span> · <span class="">\/tmp 1 GiB free/);
-  // A full disk says so instead of projecting a day; a gap shortens the window and the text says how long it was.
+  // File count first, then space, then della-tridao's own disks naming the one past 90%.
+  assert.match(html, /Shared disk · file count[\s\S]*Shared disk · space[\s\S]*della-tridao local disks/);
+  assert.match(html, /0.0 M <small>left of 0 M<\/small>[\s\S]*<b>full in about 7 days<\/b>/);
+  assert.match(html, /1.0 TiB <small>left of 2 TiB<\/small>[\s\S]*50.0% used/);
+  assert.match(html, /tile full"><h3>della-tridao local disks<\/h3>\s+<strong>\/scratch 100%<\/strong>/);
+  const calm = context.storageCards(context.disks({t: T, values: [[1, 2], [1, 2], [1, 2], [1, 4], [2, 10], [1, 2]]}));
+  assert.match(calm, /tile good"><h3>della-tridao local disks<\/h3>\s+<strong>OK<\/strong>[\s\S]*fullest: \/ at 80%/);
+  // A full disk says so instead of projecting a day.
   const full = context.disks({t: T, history: [[T - 3 * 86400, 50, 62, 10], [T, 50, 77, 10]],
     values: [[0, 2 ** 40], [23, 100], [1, 2]]});
-  assert.equal(context.storageAlerts([full[0]])[0], "Shared disk space is full");
-  assert.match(context.storageCards(full), /full now/);
-  assert.match(context.storageCards(full), /\+0.0 M in 3 days/);
-  assert.match(context.storageAlerts(full)[1], /at the last 3 days' pace/);
+  assert.equal(context.storageAlerts(full)[0], "Shared disk full now (space)");
+  assert.match(context.storageCards(full), /<b>full now<\/b>/);
   // 84.7% to 89.8% over exactly 7 days leaves 14.0 days: a warning despite floating error.
   const edge = context.disks({t: T, history: [[T - 7 * 86400, 1, 84.7, 1], [T, 1, 89.8, 1]], values: [[1, 2], [10200000, 100000000], [1, 2]]});
   assert.equal(edge[1].level, "warn");
@@ -49,19 +55,20 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
   assert.throws(() => context.disks({t: T, values: [[1, 0], [1, 1], [0, 1]]}));
   assert.throws(() => context.disks({t: T, values: [[1, 2], [1, 2]]}));
   assert.match(context.storageStatus(null, T), /Unavailable/);
-  assert.equal(context.storageUsers(undefined, 1e8), "");
-  assert.equal(context.storageUsers({t: T, rows: []}, 1e8), "");
-  const users = context.storageUsers({t: T, rows: [["ab<1", 2 ** 39, 1500000, -3 * 2 ** 30, 20000],
+  assert.equal(context.storageUsers(undefined), "");
+  assert.equal(context.storageUsers({t: T, rows: []}), "");
+  const users = context.storageUsers({t: T, rows: [["ab<1", 2 ** 39, 1500000, -3 * 2 ** 30, 0],
     ["cd2", 2 ** 41, 5e7, null, 900000], ["ef3", 2 ** 30, 7, 0, 9999], ["gh4", 2 ** 31, 9, 2 ** 31],
-    ["ij5", 2 ** 30, 1, null, null]]}, 1e8);
-  assert.match(users, /<b>ij5<\/b><\/td>\s+<td class="num">–<\/td>\s+<td class="num">–/);
-  assert.match(users, /<b>cd2<\/b>[\s\S]*<b>ab&lt;1<\/b>[\s\S]*<b>gh4<\/b>/);
-  assert.match(users, /<b>ab&lt;1<\/b><\/td>\s+<td class="num up">\+0.02 M<\/td>\s+<td class="num">−3 GiB/);
-  assert.match(users, /<td class="num">50.0 M<\/td>\s+<td class="share">.*width:50.00%/);
-  assert.match(users, /<b>gh4<\/b><\/td>\s+<td class="num">–<\/td>/);
-  assert.match(users, /Under 10k files and 1 GiB of change in 7 days: ef3 \(0.0 M, 1 GiB\)<\/td>/);
-  assert.match(users, /Share of 100.0 M files/);
-  assert.throws(() => context.storageUsers({t: T, rows: [["ab", 1.5, 0, null]]}, 1e8));
+    ["ij5", 2 ** 30, 1, null, null], ["kl6", 2 ** 30, 8, 0, 0]]});
+  // By file count; a total and its 7-day change sit in separate columns.
+  assert.match(users, /<b>cd2<\/b>[\s\S]*<b>ab&lt;1<\/b>[\s\S]*<b>gh4<\/b>[\s\S]*<b>ij5<\/b>/);
+  assert.match(users, /<b>cd2<\/b><\/td><td class="num">50.0 M<\/td>\s+<td class="num delta up">\+0.90 M<\/td><td class="num">2.0 TiB<\/td><td class="num delta">–<\/td>/);
+  assert.match(users, /<b>ab&lt;1<\/b><\/td><td class="num">1.5 M<\/td>\s+<td class="num delta">0<\/td><td class="num">512 GiB<\/td><td class="num delta">−3 GiB<\/td>/);
+  assert.match(users, /<b>ij5<\/b><\/td><td class="num">0.0 M<\/td>\s+<td class="num delta">–<\/td>/);
+  // Small accounts with little change are folded into a closed list.
+  assert.doesNotMatch(users, /<b>(ef3|kl6)<\/b>/);
+  assert.match(users, /<summary>2 more accounts\s+under 1 M files<\/summary>(kl6|ef3) 0.0 M, 1 GiB · (ef3|kl6) 0.0 M, 1 GiB<\/details>/);
+  assert.throws(() => context.storageUsers({t: T, rows: [["ab", 1.5, 0, null]]}));
   assert.doesNotMatch(context.storageStatus({t: T}, T + 900), /stale/);
   assert.match(context.storageStatus({t: T}, T + 1201), /stale/);
   const paths = context.storagePaths([[T, 10, 20, null], [T + H, 11, 21, 33], [T + 4*H, 14, 24, 34]],

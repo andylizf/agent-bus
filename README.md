@@ -386,14 +386,15 @@ GPU readings stale after two minutes.
 
 Below Now, Storage reports totals measured on the GPU node with `statvfs`: Della's shared disk
 `/scratch/gpfs/TRIDAO` (space and file count, the same disk on every Della node) and della-tridao's own
-`/scratch`, `/tmp`, `/` and `/var`. The shared disk's two cards show what is left, the change over the last 7 days
-and, when it is growing, the days until full at that pace. When any disk passes 90% used, or the shared disk would
-fill within two weeks at that pace, a warning appears at the top of the page and of Storage.
+`/scratch`, `/tmp`, `/` and `/var`. Three cards show the shared disk's file count and space (what is left and, when it
+is growing, the days until full at the recent pace) and della-tridao's own disks (OK with the fullest one, or the
+names of any past 90%). When any disk passes 90% used, or the shared disk would fill within two weeks at the recent
+pace, a one-line warning appears at the top of the page and of Storage.
 Expand the hourly trend to inspect the shared disk and `/scratch` in Eastern time.
 The snapshot publisher updates `storage.json` every ten minutes independently of GPU sampling.
-Storage readings older than 20 minutes are marked stale. Below the totals, a table lists the shared-disk space
-and file count charged to each account holding at least 1 GiB, sorted by file growth over 7 days, with each
-account's share of the file limit; accounts with no change are folded into one line. These come from the cluster's
+Storage readings older than 20 minutes are marked stale. Below the cards, a table lists the shared-disk files and
+space charged to each account holding at least 1 GiB, by file count, each with its 7-day change in its own column;
+accounts under 1 M files that changed little are folded into a closed list. These come from the cluster's
 GPFS quota metrics, the source `checkquota` reads, so files in private directories count toward their owner. While
 those metrics are unreachable the last table stays for up to a day. The storage feed contains these totals, the
 per-account table and the hourly percentages for the last year.

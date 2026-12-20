@@ -421,59 +421,72 @@ function disks(data) {
   });
 }
 
-const pace = d => `the last ${Math.round(d.change.over)} days' pace`;
 const eta = d => d.free === 0 ? "full now" : `full in about ${span(d.days)}`;
+const limit = d => d === 1 ? "file count" : "space";
+const local = d => d.name.replace("della-tridao ", "");
+const pct = d => `${Math.floor(d.used)}%`;
 
-// One line per disk that is full, nearly full, or will be within two weeks at the recent pace.
+// The warnings, each said once: the shared disk's nearest deadline, then each della-tridao disk past 90%.
 function storageAlerts(list) {
-  return list.filter(d => d.level).map(d => d.free === 0 ? `${d.name} is full` : `${d.name} ${d.used.toFixed(1)}% used` +
-    (d.days != null && d.days <= 30 ? `, ${eta(d)} at ${pace(d)}` : ""));
+  const shared = list.slice(0, 2).map((d, i) => ({...d, i})).filter(d => d.level)
+    .sort((a, b) => (a.days ?? Infinity) - (b.days ?? Infinity));
+  const out = [];
+  if (shared.length) {
+    const d = shared[0];
+    out.push(d.days != null && d.days <= 30 ? `Shared disk ${eta(d)} (${limit(d.i)})` : `Shared disk ${limit(d.i)} at ${pct(d)}`);
+  }
+  for (const d of list.slice(2).filter(d => d.level)) out.push(d.free === 0 ? `${d.name} is full` : `${d.name} at ${pct(d)}`);
+  return out;
 }
 
+function storageBanner(alerts) {
+  if (!alerts.length) return "";
+  const rest = alerts.slice(1).map(a => ` ${esc(a)}.`).join("");
+  return `<b>${esc(alerts[0])}.</b>${rest} ${alerts.length > 1 ? "When a disk fills, writes to it fail" : "After that, writes fail"} for everyone.`;
+}
+
+// Three cards: the shared disk's file count and space (what is left, and when it fills at the recent pace), then
+// della-tridao's own disks as one card that names any disk past 90%.
 function storageCards(list) {
-  return list.slice(0, 2).map((d, i) => {
-    const left = i ? `${count(d.free)} <small>left of ${count(d.total)}</small>` : `${size(d.free)} <small>left of ${size(d.total)}</small>`;
-    const week = d.change == null ? "" :
-      ` · ${signed(d.change.points * d.total / 100, i ? count : size)} in ${Math.round(d.change.over)} days`;
-    const due = d.days == null ? "" : ` · <b>${eta(d)}</b>`;
-    return `<article class="tile ${d.level}"><h3>${d.name}<span>${d.used.toFixed(1)}% used</span></h3>
-      <strong>${left}</strong><span class="storage-track"><i style="width:${d.used}%"></i></span>
-      <p class="storage-meta">${d.used.toFixed(1)}% used${week}${due}</p></article>`;
+  const total = (v, f) => f(v).replace(".0 ", " ");
+  const shared = [[1, count], [0, size]].map(([i, f]) => {
+    const d = list[i];
+    const note = d.days != null && d.days <= 60 ? `<b>${eta(d)}</b>` : `${d.used.toFixed(1)}% used`;
+    return `<article class="tile ${d.level}"><h3>Shared disk · ${limit(i)}</h3>
+      <strong>${f(d.free)} <small>left of ${total(d.total, f)}</small></strong>
+      <span class="storage-track"><i style="width:${d.used}%"></i></span><p class="storage-meta">${note}</p></article>`;
   }).join("");
+  const own = list.slice(2);
+  if (!own.length) return shared;
+  const bad = own.filter(d => d.level);
+  const fullest = own.reduce((a, b) => b.used > a.used ? b : a);
+  return shared + `<article class="tile ${bad.length ? "full" : "good"}"><h3>della-tridao local disks</h3>
+    <strong>${bad.length ? bad.map(d => `${esc(local(d))} ${pct(d)}`).join(", ") : "OK"}</strong>
+    <span class="storage-track"><i style="width:${fullest.used}%"></i></span>
+    <p class="storage-meta">${bad.length ? "past 90% used" : `fullest: ${esc(local(fullest))} at ${pct(fullest)}`}</p></article>`;
 }
 
-function storageLocal(list) {
-  const local = list.slice(2);
-  if (!local.length) return "";
-  return "della-tridao's own disks, separate from the shared disk: " + local.map(d =>
-    `<span class="${d.level}">${esc(d.name.replace("della-tridao ", ""))} ${size(d.free)} free (${d.used.toFixed(0)}% used)</span>`).join(" · ");
-}
-
-// Shared-disk space and files charged to each account, from the cluster's quota metrics, sorted by what grew this
-// week; accounts that changed by under 10k files and 1 GiB are folded into one line, while an account with no 7-day
-// baseline stays listed with "–".
-function storageUsers(users, filesLimit) {
+// Shared-disk files and space charged to each account, from the cluster's quota metrics, by file count, each with its
+// 7-day change in its own column so the totals line up. Accounts under 1 M files whose change is under 10k files and
+// 1 GiB are folded away; one with no 7-day baseline shows "–" and stays listed.
+function storageUsers(users) {
   if (!users || !Array.isArray(users.rows) || !users.rows.length) return "";
   const rows = users.rows.map(([user, bytes, files, week, filesWeek]) => {
     if (!Number.isSafeInteger(bytes) || !Number.isSafeInteger(files)) throw new Error();
     return {user, bytes, files, week, filesWeek: filesWeek ?? null};
-  });
-  const moved = r => r.filesWeek == null || r.week == null || Math.abs(r.filesWeek) >= 10000 || Math.abs(r.week) >= 2 ** 30;
-  const key = r => r.filesWeek ?? -Infinity;
-  const active = rows.filter(moved).sort((a, b) => key(b) - key(a) || (b.week ?? 0) - (a.week ?? 0));
-  const quiet = rows.filter(r => !moved(r));
+  }).sort((a, b) => b.files - a.files || b.bytes - a.bytes);
+  const shown = r => r.files >= 1e6 || r.filesWeek == null || r.week == null || Math.abs(r.filesWeek) >= 10000
+    || Math.abs(r.week) >= 2 ** 30;
+  const delta = (v, text) => `<td class="num delta${v > 0 ? " up" : ""}">${v === 0 ? "0" : signed(v, text)}</td>`;
   const gib = v => `${Math.round(v / 2 ** 30).toLocaleString("en-US")} GiB`;
-  const body = active.map(r => `<tr><td><b>${esc(r.user)}</b></td>
-      <td class="num${r.filesWeek > 0 ? " up" : ""}">${signed(r.filesWeek, v => `${(v / 1e6).toFixed(2)} M`)}</td>
-      <td class="num${r.week > 0 ? " up" : ""}">${signed(r.week, gib)}</td>
-      <td class="num">${count(r.files)}</td>
-      <td class="share"><span class="storage-track"><i style="width:${Math.min(100, 100 * r.files / filesLimit).toFixed(2)}%"></i></span></td>
-      <td class="num">${size(r.bytes)}</td></tr>`).join("");
-  const rest = quiet.length ? `<tr class="quiet"><td colspan="6">Under 10k files and 1 GiB of change in 7 days: ${quiet.map(r =>
-    `${esc(r.user)} (${count(r.files)}, ${size(r.bytes)})`).join(", ")}</td></tr>` : "";
-  return `<h3 id="h-storage-users">Who is growing (last 7 days)</h3><div class="table-scroll"><table aria-labelledby="h-storage-users">
-    <thead><tr><th>User</th><th>Files, 7 days</th><th>Space, 7 days</th><th>Files now</th><th>Share of ${count(filesLimit)} files</th><th>Space now</th></tr></thead>
-    <tbody>${body}${rest}</tbody></table></div>`;
+  const body = rows.filter(shown).map(r => `<tr><td><b>${esc(r.user)}</b></td><td class="num">${count(r.files)}</td>
+      ${delta(r.filesWeek, v => `${(v / 1e6).toFixed(2)} M`)}<td class="num">${size(r.bytes)}</td>${delta(r.week, gib)}</tr>`).join("");
+  const hidden = rows.filter(r => !shown(r));
+  const more = hidden.length ? `<details class="storage-more"><summary>${hidden.length} more account${hidden.length > 1 ? "s" : ""}
+    under 1 M files</summary>${hidden.map(r => `${esc(r.user)} ${count(r.files)}, ${size(r.bytes)}`).join(" · ")}</details>` : "";
+  return `<h3 id="h-storage-users">Shared disk by user</h3><div class="table-scroll"><table aria-labelledby="h-storage-users">
+    <thead><tr><th>User</th><th>Files</th><th class="delta">7 days</th><th>Space</th><th class="delta">7 days</th></tr></thead>
+    <tbody>${body}</tbody></table></div>${more}`;
 }
 
 function storagePaths(rows, x, y) {
@@ -546,12 +559,10 @@ async function pollStorage() {
       const list = disks(next), alerts = storageAlerts(list);
       el("storage").innerHTML = storageCards(list);
       el("storage").hidden = false;
-      el("storage-alert").innerHTML = alerts.length ? `<b>Disk almost full.</b> ${alerts.map(esc).join(". ")}. ` +
-        "When a disk is full, writes to it fail for everyone." : "";
+      el("storage-alert").innerHTML = storageBanner(alerts);
       el("storage-alert").hidden = el("disk-alert").hidden = !alerts.length;
-      el("disk-alert").innerHTML = alerts.length ? `Disk almost full: ${alerts.map(esc).join("; ")}. <a href="#storage-section">Storage</a>` : "";
-      el("storage-local").innerHTML = storageLocal(list);
-      el("storage-users").innerHTML = storageUsers(next.users, next.values[1][1]);
+      el("disk-alert").innerHTML = alerts.length ? `${alerts.map(esc).join(". ")}. <a href="#storage-section">Storage</a>` : "";
+      el("storage-users").innerHTML = storageUsers(next.users);
       el("storage-users").hidden = !next.users?.rows?.length;
       disk = next;
       el("storage-trend").hidden = !next.history?.length;

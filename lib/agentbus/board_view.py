@@ -593,18 +593,20 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
 
 #storage-section { --shared: var(--warn); --files: var(--accent); --local: var(--free); font-variant-numeric: tabular-nums; }
 #storage-stamp.stale { color: var(--warn); }
-.tiles.storage { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.storage-intro, .storage-local { margin: 0 0 12px; color: var(--ink-2); font-size: 14px; }
-.storage-local { margin: 10px 0 0; }
-.storage-local .warn, .storage-local .full { color: var(--crit); font-weight: 600; }
+.tiles.storage { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.8fr); }
 .storage-alert { margin: 0 0 12px; padding: 12px 16px; border-left: 4px solid var(--crit); background: var(--crit-bg);
-  border-radius: var(--r); font-size: 15px; line-height: 1.5; }
+  border-radius: var(--r); font-size: 16px; line-height: 1.5; }
 .storage-alert b { color: var(--crit); }
 .storage .tile.full, .storage .tile.warn { --meter: var(--crit); }
+.storage .tile.good { --meter: var(--free); }
+.storage .tile.good strong { color: var(--free); }
 .storage-meta { margin: 0; color: var(--ink-2); font-size: 14px; }
-.storage-meta b { color: var(--meter); }
-.storage-users td.up { color: var(--crit); font-weight: 600; }
-.storage-users tr.quiet td { color: var(--ink-2); font-size: 13px; }
+.storage-meta b { color: var(--meter); font-size: 15px; }
+.storage-users td.num, .storage-users th:not(:first-child) { text-align: right; }
+.storage-users th.delta, .storage-users td.delta { padding-right: 28px; color: var(--ink-2); font-size: 13px; }
+.storage-users td.delta.up { color: var(--crit); font-weight: 600; }
+.storage-more { margin-top: 8px; font-size: 13px; color: var(--ink-2); }
+.storage-more summary { cursor: pointer; width: fit-content; }
 .storage > :nth-child(1), .storage-key > :nth-child(1) { --meter: var(--shared); }
 .storage > :nth-child(2), .storage-key > :nth-child(2) { --meter: var(--files); }
 .storage > :nth-child(3), .storage-key > :nth-child(3) { --meter: var(--local); }
@@ -630,7 +632,6 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
 #storage-point { display: flex; flex-wrap: wrap; gap: 4px 15px; min-height: 1.5em; }
 .storage-users { margin-top: 16px; --meter: var(--shared); }
 .storage-users h3 { margin: 0 0 8px; font: 600 16px/1.35 var(--body); }
-.storage-users td.share { width: 30%; vertical-align: middle; }
 @media (max-width: 760px) {
   .tiles.storage { grid-template-columns: minmax(0, 1fr); }
   .storage .tile { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 9px; padding: 14px; }
