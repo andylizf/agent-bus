@@ -79,7 +79,10 @@ class Storage(unittest.TestCase):
     def test_users_collected_kept_and_expired(self):
         metrics = {"gpfs_quota_block_usage_bytes": {"1001": 3 * 2 ** 40, "1002": 2 ** 20, "1003": 2 ** 31},
                    "gpfs_quota_files_usage": {"1001": 5000, "1003": 7}}
-        week = {"gpfs_quota_block_usage_bytes": {"1001": 2 ** 40}, "gpfs_quota_files_usage": {"1001": 4000}}
+        # 1004 has a 7-day file count but no current one: its change is unknown, not a deletion.
+        metrics["gpfs_quota_block_usage_bytes"]["1004"] = 2 ** 30
+        week = {"gpfs_quota_block_usage_bytes": {"1001": 2 ** 40},
+                "gpfs_quota_files_usage": {"1001": 4000, "1004": 100000}}
 
         def urlopen(url, timeout):
             expr = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["query"][0]
@@ -87,7 +90,7 @@ class Storage(unittest.TestCase):
             body = dict(data=dict(result=[dict(metric=dict(uid=u), value=[0, str(v)]) for u, v in data.items()]))
             return io.BytesIO(json.dumps(body).encode())
 
-        names = {1001: "ab1234", 1003: "cd5678"}
+        names = {1001: "ab1234", 1003: "cd5678", 1004: "ef9012"}
         shared = SimpleNamespace(f_bavail=1, f_blocks=3, f_frsize=4096, f_favail=7, f_files=10)
         local = SimpleNamespace(f_bavail=0, f_blocks=1, f_frsize=512)
         output = io.StringIO()
@@ -97,7 +100,8 @@ class Storage(unittest.TestCase):
                 patch("os.statvfs", side_effect=[shared] + [local] * 4), redirect_stdout(output):
             exec(storage.COLLECT, {})
         reading = json.loads(output.getvalue())
-        rows = [["ab1234", 3 * 2 ** 40, 5000, 2 * 2 ** 40, 1000], ["cd5678", 2 ** 31, 7, None, None]]
+        rows = [["ab1234", 3 * 2 ** 40, 5000, 2 * 2 ** 40, 1000], ["cd5678", 2 ** 31, 7, None, None],
+                ["ef9012", 2 ** 30, 0, None, None]]
         self.assertEqual(reading["users"]["rows"], rows)
         reading["t"] = reading["users"]["t"] = T
         self.ssh.return_value = json.dumps(reading)
@@ -152,7 +156,7 @@ class Storage(unittest.TestCase):
         self.path.write_text(json.dumps(old))
         for fields in (dict(t=T - 21), dict(t=T + 3), dict(t=True), dict(user=PRIVATE),
                        dict(values=[PRIVATE] * 3), dict(values=[{PRIVATE: 1}] * 3), dict(values=VALUES + [[0, 1]]),
-                       dict(values=VALUES * 2 + [[2, 1]]),
+                       dict(values=VALUES * 2 + [[2, 1]]), dict(values=VALUES * 2 + [[0, 2 ** 53]]),
                        *(dict(values=[pair] * 3) for pair in
                          ([0, 0], [3, 2], [-1, 1], [True, 1], [1.0, 2], [1, 2, PRIVATE]))):
             with self.subTest(fields=fields):

@@ -390,48 +390,55 @@ const tib = bytes => bytes / 2 ** 40;
 const size = bytes => bytes >= 2 ** 40 ? `${tib(bytes).toFixed(1)} TiB` : `${Math.floor(bytes / 2 ** 30).toLocaleString("en-US")} GiB`;
 const count = n => `${(n / 1e6).toFixed(1)} M`;
 const signed = (v, text) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + text(Math.abs(v));
-const span = d => d < 1.5 ? "1 day" : d < 14 ? `${Math.round(d)} days` : `${Math.round(d / 7)} weeks`;
+const span = d => d < 1 ? "under a day" : d < 1.5 ? "1 day" : d < 14 ? `${Math.round(d)} days` : `${Math.round(d / 7)} weeks`;
 
 function checkPair([free, total]) {
   if (!Number.isSafeInteger(free) || !Number.isSafeInteger(total) || total <= 0 || free < 0 || free > total) throw new Error();
   return 100 * (total - free) / total;
 }
 
-// Percentage points per day over the last 7 days of hourly history, for the shared disk's space (1) or files (2).
-function weekRate(data, column) {
+// Change over up to the last 7 days of hourly history, for the shared disk's space (1) or files (2): percentage
+// points and the days actually covered, which a gap in the history can shorten (at least 3 days are required).
+function weekChange(data, column) {
   const rows = (data.history || []).filter(r => r[column] != null);
   const old = rows.find(r => r[0] >= data.t - 7 * 86400);
   const last = rows[rows.length - 1];
   if (!old || !last || last[0] - old[0] < 3 * 86400) return null;
-  return (last[column] - old[column]) / ((last[0] - old[0]) / 86400);
+  return {points: last[column] - old[column], over: (last[0] - old[0]) / 86400};
 }
 
 function disks(data) {
   if (!Array.isArray(data.values) || ![3, 6].includes(data.values.length)) throw new Error();
   return data.values.map((pair, i) => {
     const used = checkPair(pair);
-    const rate = i < 2 ? weekRate(data, i + 1) : null;
-    const days = rate > 0 ? (100 - used) / rate : null;
+    const change = i < 2 ? weekChange(data, i + 1) : null;
+    const rate = change && change.points / change.over;
+    // Rounded to a tenth of a day so that floating error at exactly 7 or 14 days does not flip the level.
+    const days = pair[0] === 0 ? 0 : rate > 0 ? Math.round(10 * (100 - used) / rate) / 10 : null;
     const level = used >= FULL_USED || days != null && days <= FULL_DAYS ? "full"
       : used >= WARN_USED || days != null && days <= WARN_DAYS ? "warn" : "";
-    return {name: diskNames[i], free: pair[0], total: pair[1], used, rate, days, level};
+    return {name: diskNames[i], free: pair[0], total: pair[1], used, change, days, level};
   });
 }
 
-// One line per disk that is nearly full or will be within two weeks at the last 7 days' pace.
+const pace = d => `the last ${Math.round(d.change.over)} days' pace`;
+const eta = d => d.free === 0 ? "full now" : `full in about ${span(d.days)}`;
+
+// One line per disk that is full, nearly full, or will be within two weeks at the recent pace.
 function storageAlerts(list) {
-  return list.filter(d => d.level).map(d => `${d.name} ${d.used.toFixed(1)}% used` +
-    (d.days != null && d.days <= 30 ? `, full in about ${span(d.days)} at the last 7 days' pace` : ""));
+  return list.filter(d => d.level).map(d => d.free === 0 ? `${d.name} is full` : `${d.name} ${d.used.toFixed(1)}% used` +
+    (d.days != null && d.days <= 30 ? `, ${eta(d)} at ${pace(d)}` : ""));
 }
 
 function storageCards(list) {
   return list.slice(0, 2).map((d, i) => {
     const left = i ? `${count(d.free)} <small>left of ${count(d.total)}</small>` : `${size(d.free)} <small>left of ${size(d.total)}</small>`;
-    const week = d.rate == null ? "" : ` · ${signed(d.rate * 7 * d.total / 100, i ? count : size)} in 7 days`;
-    const eta = d.days == null ? "" : ` · <b>full in about ${span(d.days)}</b>`;
+    const week = d.change == null ? "" :
+      ` · ${signed(d.change.points * d.total / 100, i ? count : size)} in ${Math.round(d.change.over)} days`;
+    const due = d.days == null ? "" : ` · <b>${eta(d)}</b>`;
     return `<article class="tile ${d.level}"><h3>${d.name}<span>${d.used.toFixed(1)}% used</span></h3>
       <strong>${left}</strong><span class="storage-track"><i style="width:${d.used}%"></i></span>
-      <p class="storage-meta">${d.used.toFixed(1)}% used${week}${eta}</p></article>`;
+      <p class="storage-meta">${d.used.toFixed(1)}% used${week}${due}</p></article>`;
   }).join("");
 }
 
@@ -443,14 +450,15 @@ function storageLocal(list) {
 }
 
 // Shared-disk space and files charged to each account, from the cluster's quota metrics, sorted by what grew this
-// week; accounts that did not change are folded into one line.
+// week; accounts that changed by under 10k files and 1 GiB are folded into one line, while an account with no 7-day
+// baseline stays listed with "–".
 function storageUsers(users, filesLimit) {
   if (!users || !Array.isArray(users.rows) || !users.rows.length) return "";
   const rows = users.rows.map(([user, bytes, files, week, filesWeek]) => {
     if (!Number.isSafeInteger(bytes) || !Number.isSafeInteger(files)) throw new Error();
     return {user, bytes, files, week, filesWeek: filesWeek ?? null};
   });
-  const moved = r => Math.abs(r.filesWeek ?? 0) >= 10000 || Math.abs(r.week ?? 0) >= 2 ** 30;
+  const moved = r => r.filesWeek == null || r.week == null || Math.abs(r.filesWeek) >= 10000 || Math.abs(r.week) >= 2 ** 30;
   const key = r => r.filesWeek ?? -Infinity;
   const active = rows.filter(moved).sort((a, b) => key(b) - key(a) || (b.week ?? 0) - (a.week ?? 0));
   const quiet = rows.filter(r => !moved(r));
@@ -461,7 +469,7 @@ function storageUsers(users, filesLimit) {
       <td class="num">${count(r.files)}</td>
       <td class="share"><span class="storage-track"><i style="width:${Math.min(100, 100 * r.files / filesLimit).toFixed(2)}%"></i></span></td>
       <td class="num">${size(r.bytes)}</td></tr>`).join("");
-  const rest = quiet.length ? `<tr class="quiet"><td colspan="6">No change in 7 days: ${quiet.map(r =>
+  const rest = quiet.length ? `<tr class="quiet"><td colspan="6">Under 10k files and 1 GiB of change in 7 days: ${quiet.map(r =>
     `${esc(r.user)} (${count(r.files)}, ${size(r.bytes)})`).join(", ")}</td></tr>` : "";
   return `<h3 id="h-storage-users">Who is growing (last 7 days)</h3><div class="table-scroll"><table aria-labelledby="h-storage-users">
     <thead><tr><th>User</th><th>Files, 7 days</th><th>Space, 7 days</th><th>Files now</th><th>Share of ${count(filesLimit)} files</th><th>Space now</th></tr></thead>

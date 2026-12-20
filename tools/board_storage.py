@@ -54,7 +54,7 @@ def users():
             continue
         count = int(files.get(uid, 0))
         rows.append([name, int(used), count, int(used - week[uid]) if uid in week else None,
-                     count - int(files_week[uid]) if uid in files_week else None])
+                     count - int(files_week[uid]) if uid in files and uid in files_week else None])
     return sorted(rows, key=lambda row: -row[1])
 
 try:
@@ -85,7 +85,8 @@ def _reading(data, now):
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError
         free, total = pair
-        if type(free) is not int or type(total) is not int or not (0 <= free <= total and total > 0):
+        # The page reads these as JavaScript numbers, exact only below 2**53.
+        if type(free) is not int or type(total) is not int or not (0 <= free <= total and 0 < total < 2 ** 53):
             raise ValueError
         point.append(round(100 * (total - free) / total, 3))
     return point[:4]
