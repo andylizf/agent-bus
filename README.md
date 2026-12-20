@@ -384,15 +384,19 @@ measurements and board states.
 The page shows the [latest snapshot](https://b300-board.github.io/snapshot.html) if the feed fails and marks
 GPU readings stale after two minutes.
 
-Below Now, Storage reports three aggregate totals measured on the GPU node with `statvfs`:
-GPFS TRIDAO space, GPFS TRIDAO file count and local `/scratch` space. Each metric shows the percent used
-and the remaining GiB or file count. Expand the hourly trend to inspect readings in Eastern time.
+Below Now, Storage reports totals measured on the GPU node with `statvfs`: Della's shared disk
+`/scratch/gpfs/TRIDAO` (space and file count, the same disk on every Della node) and della-tridao's own
+`/scratch`, `/tmp`, `/` and `/var`. The shared disk's two cards show what is left, the change over the last 7 days
+and, when it is growing, the days until full at that pace. When any disk passes 90% used, or the shared disk would
+fill within two weeks at that pace, a warning appears at the top of the page and of Storage.
+Expand the hourly trend to inspect the shared disk and `/scratch` in Eastern time.
 The snapshot publisher updates `storage.json` every ten minutes independently of GPU sampling.
-Storage readings older than 20 minutes are marked stale. Below the totals, a table lists the GPFS TRIDAO space
-and file count charged to each account holding at least 1 GiB, with its share of the fileset's space limit and its
-change over 7 days. These come from the cluster's GPFS quota metrics, the source `checkquota` reads, so files in
-private directories count toward their owner. While those metrics are unreachable the last table stays for up to
-a day. The storage feed contains these totals, the per-account table and the hourly percentages for the last year.
+Storage readings older than 20 minutes are marked stale. Below the totals, a table lists the shared-disk space
+and file count charged to each account holding at least 1 GiB, sorted by file growth over 7 days, with each
+account's share of the file limit; accounts with no change are folded into one line. These come from the cluster's
+GPFS quota metrics, the source `checkquota` reads, so files in private directories count toward their owner. While
+those metrics are unreachable the last table stays for up to a day. The storage feed contains these totals, the
+per-account table and the hourly percentages for the last year.
 
 On mac-mini, `io.github.andylizf.b300-board-live` runs `tools/board_feed.py`. It collects one reading over a
 shared SSH connection and sends the JSON to the upload-only SSH command `tools/board_upload.py`.
