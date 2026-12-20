@@ -1,4 +1,8 @@
-"""Public B300 filesystem totals, per-user TRIDAO usage and hourly usage history."""
+"""Public B300 filesystem totals, per-user TRIDAO usage and hourly usage history.
+
+values: shared-disk space, shared-disk files, then della-tridao /scratch, /tmp, / and /var. The page warns about
+any of them; history keeps only the first three.
+"""
 
 import json
 import re
@@ -39,6 +43,7 @@ def users():
     size = quota("gpfs_quota_block_usage_bytes")
     files = quota("gpfs_quota_files_usage")
     week = quota("gpfs_quota_block_usage_bytes", " offset 7d")
+    files_week = quota("gpfs_quota_files_usage", " offset 7d")
     rows = []
     for uid, used in size.items():
         if used < 2 ** 30:
@@ -47,7 +52,9 @@ def users():
             name = pwd.getpwuid(int(uid)).pw_name
         except (KeyError, ValueError):
             continue
-        rows.append([name, int(used), int(files.get(uid, 0)), int(used - week[uid]) if uid in week else None])
+        count = int(files.get(uid, 0))
+        rows.append([name, int(used), count, int(used - week[uid]) if uid in week else None,
+                     count - int(files_week[uid]) if uid in files_week else None])
     return sorted(rows, key=lambda row: -row[1])
 
 try:
@@ -58,6 +65,7 @@ except Exception:
 shared = filesystem("/scratch/gpfs/TRIDAO", "gpfs")
 local = filesystem("/scratch", "xfs")
 values = [space(shared), [shared.f_favail, shared.f_files], space(local)]
+values += [space(filesystem(path, "xfs")) for path in ("/tmp", "/", "/var")]
 reading = dict(t=int(time.time()), values=values)
 if by_user is not None:
     reading["users"] = by_user
@@ -69,7 +77,8 @@ def _reading(data, now):
     t, values = data["t"], data["values"]
     if type(t) is not int or not 0 < t <= now + 2:
         raise ValueError
-    if not isinstance(values, list) or len(values) != 3:
+    # Six pairs; a cache written before /tmp, / and /var were sampled holds three.
+    if not isinstance(values, list) or len(values) not in (3, 6):
         raise ValueError
     point = [t]
     for pair in values:
@@ -79,7 +88,7 @@ def _reading(data, now):
         if type(free) is not int or type(total) is not int or not (0 <= free <= total and total > 0):
             raise ValueError
         point.append(round(100 * (total - free) / total, 3))
-    return point
+    return point[:4]
 
 
 def _users(users, t):
@@ -88,9 +97,12 @@ def _users(users, t):
     if type(users["t"]) is not int or not 0 < users["t"] <= t or len(users["rows"]) > 500:
         raise ValueError
     for row in users["rows"]:
-        if not isinstance(row, list) or len(row) != 4 or type(row[0]) is not str or not NETID.fullmatch(row[0]):
+        # Five fields; a table cached before the 7-day file change was collected holds four.
+        if not isinstance(row, list) or len(row) not in (4, 5) or type(row[0]) is not str \
+                or not NETID.fullmatch(row[0]):
             raise ValueError
-        if any(type(v) is not int or v < 0 for v in row[1:3]) or not (row[3] is None or type(row[3]) is int):
+        if any(type(v) is not int or v < 0 for v in row[1:3]) or any(v is not None and type(v) is not int
+                                                                   for v in row[3:]):
             raise ValueError
     return users
 

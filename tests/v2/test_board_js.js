@@ -19,20 +19,37 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
     } };
   const context = { document, fetch: () => new Promise(() => {}), setInterval() {}, AbortSignal };
   vm.runInNewContext(source, context);
-  const html = context.storageCards([[2 ** 30, 2 ** 31], [1234, 10000], [0, 2 ** 30]]);
-  assert.match(html, /50.0% used.*\s+<strong>1 <small>GiB free/);
-  assert.match(html, /1,234 <small>files free/);
-  assert.match(html, /100.0% used/);
-  assert.throws(() => context.storageCards([[1, 0], [1, 1], [0, 1]]));
+  // Shared files grew 10 points in 7 days from 80% to 90%: 10 points left at ~1.43 points/day is 7 days.
+  const history = [[T - 7 * 86400, 50, 80, 10], [T, 50, 90, 10]];
+  const list = context.disks({t: T, history, values: [[2 ** 40, 2 ** 41], [1000, 10000], [0, 2 ** 30],
+    [2 ** 30, 2 ** 31], [2 ** 34, 2 ** 35], [2 ** 30, 2 ** 31]]});
+  assert.deepEqual(list.map(d => d.level), ["", "full", "full", "", "", ""]);
+  assert.equal(Math.round(list[1].days), 7);
+  const alerts = context.storageAlerts(list);
+  assert.deepEqual(Array.from(alerts), ["Shared disk files 90.0% used, full in about 7 days at the last 7 days' pace",
+    "della-tridao /scratch 100.0% used"]);
+  const html = context.storageCards(list);
+  assert.match(html, /1.0 TiB <small>left of 2.0 TiB/);
+  assert.match(html, /tile full.*\s+<strong>0.0 M <small>left of 0.0 M.*\s+.*\+0.0 M in 7 days · <b>full in about 7 days/);
+  assert.match(context.storageLocal(list), /<span class="full">\/scratch 0 GiB free \(100% used\)<\/span> · <span class="">\/tmp 1 GiB free/);
+  // An older snapshot has only three disks and no history: nothing is projected and no local line beyond /scratch.
+  const old = context.disks({t: T, values: [[1, 2], [1, 2], [1, 2]]});
+  assert.equal(old.length, 3);
+  assert.equal(old[0].days, null);
+  assert.throws(() => context.disks({t: T, values: [[1, 0], [1, 1], [0, 1]]}));
+  assert.throws(() => context.disks({t: T, values: [[1, 2], [1, 2]]}));
   assert.match(context.storageStatus(null, T), /Unavailable/);
-  assert.equal(context.storageUsers(undefined, 2 ** 40), "");
-  assert.equal(context.storageUsers({t: T, rows: []}, 2 ** 40), "");
-  const users = context.storageUsers({t: T, rows: [["ab<1", 2 ** 39, 1500000, -3 * 2 ** 30], ["cd2", 2 ** 41, 0, null]]}, 2 ** 40);
-  assert.match(users, /<b>ab&lt;1<\/b><\/td><td class="num">0.50 TiB/);
-  assert.match(users, /width:50.00%.*\s+<td class="num">1.50 M<\/td><td class="num">−3 GiB/);
-  assert.match(users, /width:100.00%.*\s+<td class="num">0.00 M<\/td><td class="num">–/);
-  assert.match(users, /Share of 1.00 TiB/);
-  assert.throws(() => context.storageUsers({t: T, rows: [["ab", 1.5, 0, null]]}, 2 ** 40));
+  assert.equal(context.storageUsers(undefined, 1e8), "");
+  assert.equal(context.storageUsers({t: T, rows: []}, 1e8), "");
+  const users = context.storageUsers({t: T, rows: [["ab<1", 2 ** 39, 1500000, -3 * 2 ** 30, 20000],
+    ["cd2", 2 ** 41, 5e7, null, 900000], ["ef3", 2 ** 30, 7, 0, 0], ["gh4", 2 ** 31, 9, 2 ** 31]]}, 1e8);
+  assert.match(users, /<b>cd2<\/b>[\s\S]*<b>ab&lt;1<\/b>[\s\S]*<b>gh4<\/b>/);
+  assert.match(users, /<b>ab&lt;1<\/b><\/td>\s+<td class="num up">\+0.02 M<\/td>\s+<td class="num">−3 GiB/);
+  assert.match(users, /<td class="num">50.0 M<\/td>\s+<td class="share">.*width:50.00%/);
+  assert.match(users, /<b>gh4<\/b><\/td>\s+<td class="num">–<\/td>/);
+  assert.match(users, /No change in 7 days: ef3 \(0.0 M, 1 GiB\)/);
+  assert.match(users, /Share of 100.0 M files/);
+  assert.throws(() => context.storageUsers({t: T, rows: [["ab", 1.5, 0, null]]}, 1e8));
   assert.doesNotMatch(context.storageStatus({t: T}, T + 900), /stale/);
   assert.match(context.storageStatus({t: T}, T + 1201), /stale/);
   const paths = context.storagePaths([[T, 10, 20, null], [T + H, 11, 21, 33], [T + 4*H, 14, 24, 34]],

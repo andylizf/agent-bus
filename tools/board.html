@@ -18,7 +18,7 @@
     <p class="eyebrow"><span id="mode">GPU board</span><time class="stamp" id="stamp"></time></p>
     <h1>B300 GPU board <span id="gpu-count"></span></h1>
     <div class="summary" id="summary" hidden></div>
-    <div class="notes" role="status"><p id="status">Loading board data…</p></div>
+    <div class="notes" role="status"><p id="status">Loading board data…</p><p class="warn" id="disk-alert" hidden></p></div>
     <noscript>JavaScript is required to display the board.</noscript>
   </header>
   <section aria-labelledby="h-now" id="now-section" hidden>
@@ -27,12 +27,15 @@
   </section>
   <section aria-labelledby="h-storage" id="storage-section">
     <div class="sec-head"><h2 id="h-storage">Storage</h2><p id="storage-stamp" role="status"></p></div>
+    <p class="storage-intro">Della's shared disk <code>/scratch/gpfs/TRIDAO</code> is the same disk on every Della node, della-tridao included.</p>
+    <p class="storage-alert" id="storage-alert" role="alert" hidden></p>
     <div class="tiles storage" id="storage" hidden></div>
+    <p class="storage-local" id="storage-local"></p>
     <div class="storage-users" id="storage-users" hidden></div>
     <details id="storage-trend" hidden>
       <summary>Used % by hour (ET)</summary>
       <div class="storage-controls">
-        <span class="storage-key"><span>GPFS</span><span>Files</span><span>Local</span></span>
+        <span class="storage-key"><span>Shared space</span><span>Shared files</span><span>/scratch</span></span>
         <div id="storage-ranges">
           <button type="button" data-days="7" aria-pressed="true">7D</button>
           <button type="button" data-days="30" aria-pressed="false">30D</button>
