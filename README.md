@@ -387,9 +387,8 @@ GPU readings stale after two minutes.
 Below Now, Storage reports totals measured on the GPU node with `statvfs`: Della's shared disk
 `/scratch/gpfs/TRIDAO` (space and file count, the same disk on every Della node) and della-tridao's own
 `/scratch`, `/tmp`, `/` and `/var`. Three cards show the shared disk's file count and space (what is left and, when it
-is growing, the days until full at the median daily change of the last 7 days, which one large cleanup does not
-hide) and della-tridao's own disks (OK with the fullest one, or the
-names of any past 90%). When any disk passes 90% used, or the shared disk would fill within two weeks at the recent
+would fill within 60 days, how soon, at the median daily change of the last 7 days, which one large cleanup does not
+hide) and della-tridao's own disks (OK with the fullest one, or the names of any past 90%). When any disk passes 90% used, or the shared disk would fill within two weeks at the recent
 pace, a one-line warning appears at the top of the page and of Storage.
 Expand the hourly trend to inspect the shared disk and `/scratch` in Eastern time.
 The snapshot publisher updates `storage.json` every ten minutes independently of GPU sampling.

@@ -607,8 +607,8 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
 .storage-users td.delta.up { color: var(--crit); font-weight: 600; }
 .storage-more { margin-top: 8px; font-size: 13px; color: var(--ink-2); }
 .storage-more summary { cursor: pointer; width: fit-content; }
-.storage > :nth-child(1), .storage-key > :nth-child(1) { --meter: var(--shared); }
-.storage > :nth-child(2), .storage-key > :nth-child(2) { --meter: var(--files); }
+.storage > :nth-child(2), .storage-key > :nth-child(1) { --meter: var(--shared); }
+.storage > :nth-child(1), .storage-key > :nth-child(2) { --meter: var(--files); }
 .storage > :nth-child(3), .storage-key > :nth-child(3) { --meter: var(--local); }
 .storage .tile { gap: 8px; }
 .storage h3, .storage-controls { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; justify-content: space-between; }

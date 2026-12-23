@@ -390,7 +390,7 @@ const tib = bytes => bytes / 2 ** 40;
 const size = bytes => bytes >= 2 ** 40 ? `${tib(bytes).toFixed(1)} TiB` : `${Math.floor(bytes / 2 ** 30).toLocaleString("en-US")} GiB`;
 const count = n => `${(n / 1e6).toFixed(1)} M`;
 const signed = (v, text) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + text(Math.abs(v));
-const span = d => d < 1 ? "under a day" : d < 1.5 ? "1 day" : d < 14 ? `${Math.round(d)} days` : `${Math.round(d / 7)} weeks`;
+const span = d => d < 1.5 ? "1 day" : d < 14 ? `${Math.round(d)} days` : `${Math.round(d / 7)} weeks`;
 
 function checkPair([free, total]) {
   if (!Number.isSafeInteger(free) || !Number.isSafeInteger(total) || total <= 0 || free < 0 || free > total) throw new Error();
@@ -399,14 +399,14 @@ function checkPair([free, total]) {
 
 // Percentage points per day for the shared disk's space (1) or files (2): the median of the last 7 days' daily
 // changes, so that one large cleanup does not hide the growth on the other days. Days without a reading near both
-// ends are skipped, and fewer than 3 days give no pace.
+// ends are skipped, each change is divided by the time between its two readings, and fewer than 3 days give no pace.
 function dailyPace(data, column) {
   const rows = (data.history || []).filter(r => r[column] != null);
-  const at = t => rows.findLast(r => r[0] <= t && r[0] > t - 6 * HOUR)?.[column];
+  const at = t => rows.findLast(r => r[0] <= t && r[0] > t - 6 * HOUR);
   const changes = [];
   for (let k = 0; k < 7; k++) {
     const last = at(data.t - k * 86400), first = at(data.t - (k + 1) * 86400);
-    if (last != null && first != null) changes.push(last - first);
+    if (last && first) changes.push((last[column] - first[column]) / ((last[0] - first[0]) / 86400));
   }
   if (changes.length < 3) return null;
   changes.sort((a, b) => a - b);
@@ -427,7 +427,7 @@ function disks(data) {
   });
 }
 
-const eta = d => d.free === 0 ? "full now" : `full in about ${span(d.days)}`;
+const eta = d => d.free === 0 ? "full now" : d.days < 1 ? "full in under a day" : `full in about ${span(d.days)}`;
 const limit = d => d === 1 ? "file count" : "space";
 const local = d => d.name.replace("della-tridao ", "");
 const pct = d => `${Math.floor(d.used)}%`;
@@ -435,7 +435,7 @@ const pct = d => `${Math.floor(d.used)}%`;
 // The warnings, each said once: the shared disk's nearest deadline, then each della-tridao disk past 90%.
 function storageAlerts(list) {
   const shared = list.slice(0, 2).map((d, i) => ({...d, i})).filter(d => d.level)
-    .sort((a, b) => (a.days ?? Infinity) - (b.days ?? Infinity));
+    .sort((a, b) => (b.free === 0) - (a.free === 0) || (a.days ?? 1e9) - (b.days ?? 1e9) || b.used - a.used);
   const out = [];
   if (shared.length) {
     const d = shared[0];

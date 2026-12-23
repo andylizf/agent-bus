@@ -40,6 +40,17 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
   // A cleanup of 6 points on one day leaves the pace of the other days: 1 point a day, 8 points left.
   const files = (h, free = 800) => context.disks({t: T, history: h, values: [[1, 2], [free, 10000], [1, 2]]})[1];
   assert.equal(files(daily([92, 93, 94, 95, 96, 90, 91, 92])).days, 8);
+  // Readings up to 6 hours early are scaled by the time between them: 0.96 points a day, 13 days left, still warned.
+  const uneven = files([[72, 84.64], [50, 85.52], [28, 86.4], [0, 87.52]].map(([h, v]) => [T - h * H, 50, v, 10]), 1248);
+  assert.equal(uneven.days, 13);
+  assert.equal(uneven.level, "warn");
+  // A limit already reached is named before one that is hours away, and without a deadline the fuller one is named.
+  const both = (space, count, h) => context.storageAlerts(context.disks({t: T, history: h,
+    values: [[space, 10000], [count, 10000], [1, 2]]}))[0];
+  const rising = [3, 2, 1, 0].map(k => [T - k * 86400, 99.96 - k, 100 - k, 10]);
+  assert.equal(both(4, 0, rising), "Shared disk full now (file count)");
+  assert.equal(both(4, 100, rising), "Shared disk full in under a day (space)");
+  assert.equal(both(1000, 100, []), "Shared disk file count at 99%");
   // Shrinking on most days projects nothing; neither do two days of history or a gap that leaves fewer than three.
   assert.equal(files(daily([97, 96, 95, 94, 93, 92, 91, 92])).days, null);
   assert.equal(files(daily([90, 91, 92])).days, null);
