@@ -19,8 +19,11 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
     } };
   const context = { document, fetch: () => new Promise(() => {}), setInterval() {}, AbortSignal };
   vm.runInNewContext(source, context);
+  // One reading a day, oldest first, for the shared disk's file count.
+  const daily = files => files.map((v, i) => [T - (files.length - 1 - i) * 86400, 50, v, 10]);
   // Shared files grew 10 points in 7 days from 80% to 90%: 10 points left at ~1.43 points/day is 7 days.
-  const history = [[T - 7 * 86400, 50, 80, 10], [T, 50, 90, 10]];
+  const week = (from, to) => daily(Array.from({length: 8}, (_, i) => from + (to - from) * i / 7));
+  const history = week(80, 90);
   const list = context.disks({t: T, history, values: [[2 ** 40, 2 ** 41], [1000, 10000], [0, 2 ** 30],
     [2 ** 30, 2 ** 31], [2 ** 34, 2 ** 35], [2 ** 30, 2 ** 31]]});
   assert.deepEqual(list.map(d => d.level), ["", "full", "full", "", "", ""]);
@@ -31,7 +34,16 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
     "is full. When a disk fills, writes to it fail for everyone.");
   assert.equal(context.storageBanner(alerts.slice(0, 1)), "<b>Shared disk full in about 7 days (file count).</b> After " +
     "that, writes fail for everyone.");
+  assert.equal(context.storageBanner(["Shared disk file count at 91%"]), "<b>Shared disk file count at 91%.</b> When a " +
+    "disk fills, writes to it fail for everyone.");
   assert.equal(context.storageBanner([]), "");
+  // A cleanup of 6 points on one day leaves the pace of the other days: 1 point a day, 8 points left.
+  const files = (h, free = 800) => context.disks({t: T, history: h, values: [[1, 2], [free, 10000], [1, 2]]})[1];
+  assert.equal(files(daily([92, 93, 94, 95, 96, 90, 91, 92])).days, 8);
+  // Shrinking on most days projects nothing; neither do two days of history or a gap that leaves fewer than three.
+  assert.equal(files(daily([97, 96, 95, 94, 93, 92, 91, 92])).days, null);
+  assert.equal(files(daily([90, 91, 92])).days, null);
+  assert.equal(files(daily([85, 86, 87, 88, 89, 90, 91, 92]).filter((_, i) => i < 2 || i > 5)).days, null);
   const html = context.storageCards(list);
   // File count first, then space, then della-tridao's own disks naming the one past 90%.
   assert.match(html, /Shared disk · file count[\s\S]*Shared disk · space[\s\S]*della-tridao local disks/);
@@ -41,12 +53,12 @@ test("storage renders aggregate totals, preserves gaps and ages independently of
   const calm = context.storageCards(context.disks({t: T, values: [[1, 2], [1, 2], [1, 2], [1, 4], [2, 10], [1, 2]]}));
   assert.match(calm, /tile good"><h3>della-tridao local disks<\/h3>\s+<strong>OK<\/strong>[\s\S]*fullest: \/ at 80%/);
   // A full disk says so instead of projecting a day.
-  const full = context.disks({t: T, history: [[T - 3 * 86400, 50, 62, 10], [T, 50, 77, 10]],
+  const full = context.disks({t: T, history: daily([62, 67, 72, 77]),
     values: [[0, 2 ** 40], [23, 100], [1, 2]]});
   assert.equal(context.storageAlerts(full)[0], "Shared disk full now (space)");
   assert.match(context.storageCards(full), /<b>full now<\/b>/);
   // 84.7% to 89.8% over exactly 7 days leaves 14.0 days: a warning despite floating error.
-  const edge = context.disks({t: T, history: [[T - 7 * 86400, 1, 84.7, 1], [T, 1, 89.8, 1]], values: [[1, 2], [10200000, 100000000], [1, 2]]});
+  const edge = context.disks({t: T, history: week(84.7, 89.8), values: [[1, 2], [10200000, 100000000], [1, 2]]});
   assert.equal(edge[1].level, "warn");
   // An older snapshot has only three disks and no history: nothing is projected and no local line beyond /scratch.
   const old = context.disks({t: T, values: [[1, 2], [1, 2], [1, 2]]});

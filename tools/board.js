@@ -397,27 +397,33 @@ function checkPair([free, total]) {
   return 100 * (total - free) / total;
 }
 
-// Change over up to the last 7 days of hourly history, for the shared disk's space (1) or files (2): percentage
-// points and the days actually covered, which a gap in the history can shorten (at least 3 days are required).
-function weekChange(data, column) {
+// Percentage points per day for the shared disk's space (1) or files (2): the median of the last 7 days' daily
+// changes, so that one large cleanup does not hide the growth on the other days. Days without a reading near both
+// ends are skipped, and fewer than 3 days give no pace.
+function dailyPace(data, column) {
   const rows = (data.history || []).filter(r => r[column] != null);
-  const old = rows.find(r => r[0] >= data.t - 7 * 86400);
-  const last = rows[rows.length - 1];
-  if (!old || !last || last[0] - old[0] < 3 * 86400) return null;
-  return {points: last[column] - old[column], over: (last[0] - old[0]) / 86400};
+  const at = t => rows.findLast(r => r[0] <= t && r[0] > t - 6 * HOUR)?.[column];
+  const changes = [];
+  for (let k = 0; k < 7; k++) {
+    const last = at(data.t - k * 86400), first = at(data.t - (k + 1) * 86400);
+    if (last != null && first != null) changes.push(last - first);
+  }
+  if (changes.length < 3) return null;
+  changes.sort((a, b) => a - b);
+  const mid = changes.length >> 1;
+  return changes.length % 2 ? changes[mid] : (changes[mid - 1] + changes[mid]) / 2;
 }
 
 function disks(data) {
   if (!Array.isArray(data.values) || ![3, 6].includes(data.values.length)) throw new Error();
   return data.values.map((pair, i) => {
     const used = checkPair(pair);
-    const change = i < 2 ? weekChange(data, i + 1) : null;
-    const rate = change && change.points / change.over;
+    const rate = i < 2 ? dailyPace(data, i + 1) : null;
     // Rounded to a tenth of a day so that floating error at exactly 7 or 14 days does not flip the level.
     const days = pair[0] === 0 ? 0 : rate > 0 ? Math.round(10 * (100 - used) / rate) / 10 : null;
     const level = used >= FULL_USED || days != null && days <= FULL_DAYS ? "full"
       : used >= WARN_USED || days != null && days <= WARN_DAYS ? "warn" : "";
-    return {name: diskNames[i], free: pair[0], total: pair[1], used, change, days, level};
+    return {name: diskNames[i], free: pair[0], total: pair[1], used, days, level};
   });
 }
 
@@ -442,7 +448,8 @@ function storageAlerts(list) {
 function storageBanner(alerts) {
   if (!alerts.length) return "";
   const rest = alerts.slice(1).map(a => ` ${esc(a)}.`).join("");
-  return `<b>${esc(alerts[0])}.</b>${rest} ${alerts.length > 1 ? "When a disk fills, writes to it fail" : "After that, writes fail"} for everyone.`;
+  const dated = alerts.length === 1 && alerts[0].includes("full in");
+  return `<b>${esc(alerts[0])}.</b>${rest} ${dated ? "After that, writes fail" : "When a disk fills, writes to it fail"} for everyone.`;
 }
 
 // Three cards: the shared disk's file count and space (what is left, and when it fills at the recent pace), then
